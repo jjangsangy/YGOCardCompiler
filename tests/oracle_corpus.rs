@@ -275,7 +275,7 @@ fn parse_project_ignis_lua_metadata(lua_src: &str) -> LuaScriptOracle {
 fn layer3_project_ignis_cardscripts_static_metadata_oracle() {
     let index = CardIndex::cached_corpus_index();
 
-    // Official ProjectIgnis Lua metadata for The Eye of Timaeus (c1784686.lua) vs Soul Servant (c23020408.lua)
+    // Adapted from ProjectIgnis/CardScripts (c1784686.lua, c23020408.lua) — Copyright (C) 2020-2025 Project Ignis contributors (AGPL-3.0).
     let timaeus_lua = r#"
         local s,id=GetID()
         function s.initial_effect(c)

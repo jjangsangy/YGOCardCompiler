@@ -48,3 +48,9 @@ bun run dev
 ```
 
 Then open `http://localhost:8080` in your browser.
+
+## License & Notices
+
+YGOCardCompiler is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [`LICENSE`](./LICENSE) and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+
+YGOCardCompiler is an independent, fan-made tool and is not affiliated with Konami Digital Entertainment. Yu-Gi-Oh! and all related card names, artwork, and trademarks are the property of Studio Dice / SHUEISHA, TV TOKYO, KONAMI.

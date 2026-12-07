@@ -1,4 +1,10 @@
-//! Procedural Yu-Gi-Oh! Series 10 Card Frame & Asset Generator based on `alixsep/yugilife`.
+//! Procedural Yu-Gi-Oh! Series 10 Card Frame & Asset Generator derived from `alixsep/yugilife`.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+//!
+//! Notice of Modification (AGPL-3.0 §5(a)):
+//! - Upstream work: `alixsep/yugilife` (<https://github.com/alixsep/yugilife>), licensed under AGPL-3.0-only.
+//! - Ported from TypeScript/JSON to Rust on 2026-10-28 and modified through 2026-11-06 for YGOCardCompiler.
 //!
 //! Implements:
 //! - The 3D RGB polynomial color-grading engine (`apply_yugilife_polynomial_rgb`) and exact

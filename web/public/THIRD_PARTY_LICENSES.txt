@@ -1,0 +1,314 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+============================================
+
+YGOCardCompiler is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0-only). See /LICENSE.txt and https://github.com/jjangsangy/YGOCardCompiler.
+
+-------------------------------------------------------------------------------
+1. INCORPORATED & UPSTREAM AGPL-3.0 COMPONENTS
+-------------------------------------------------------------------------------
+
+- yugilife (https://github.com/alixsep/yugilife)
+  Author: Alixsep
+  License: AGPL-3.0-only
+  Scope: Series-10 card color-grading engine, bevel renderer, SVG/WebP data,
+  and Series-10 frame/orb/icon assets (ported/modified 2026-10-28 to 2026-11-06).
+
+- Project Ignis (CardScripts, Distribution, DeltaBagooska)
+  https://github.com/ProjectIgnis/CardScripts
+  https://github.com/ProjectIgnis/Distribution
+  https://github.com/ProjectIgnis/DeltaBagooska
+  Copyright (C) 2020-2025 Project Ignis contributors
+  License: AGPL-3.0
+  Scope: Archetype/string tables ingested into cards-index.bin and Lua test excerpts.
+
+-------------------------------------------------------------------------------
+2. COMPILED WEBASSEMBLY RUST DEPENDENCIES — MIT LICENSE (76 crates)
+-------------------------------------------------------------------------------
+
+The following crates are linked into the WebAssembly bundle under the MIT License
+(for dual-licensed MIT/Apache-2.0 crates, the MIT License is elected):
+
+- anyhow 1.0.104 (https://github.com/dtolnay/anyhow)
+  Copyright (c) David Tolnay <dtolnay@gmail.com>
+- bincode 1.3.3 (https://github.com/servo/bincode)
+  Copyright (c) 2014 Ty Overby
+- bitflags 2.13.2 (https://github.com/bitflags/bitflags)
+  Copyright (c) 2014 The Rust Project Developers
+- bytes 1.12.1 (https://github.com/tokio-rs/bytes)
+  Copyright (c) 2018 Carl Lerche
+- cfg-if 1.0.5 (https://github.com/rust-lang/cfg-if)
+  Copyright (c) 2014 Alex Crichton
+- dioxus 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Dioxus Labs, ealmloff
+- dioxus-cli-config 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-config-macros 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Dioxus Labs
+- dioxus-core 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- dioxus-core-types 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-devtools 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-devtools-types 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-document 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-history 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- dioxus-hooks 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- dioxus-html 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- dioxus-interpreter-js 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- dioxus-router 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-signals 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-stores 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley, Evan Almloff
+- dioxus-web 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Jonathan Kelley
+- enumset 1.1.15 (https://github.com/Lymia/enumset)
+  Copyright (c) 2017-2025 Alissa Rao <aura@aura.moe>
+- euclid 0.22.14 (https://github.com/servo/euclid)
+  Copyright (c) 2012-2013 Mozilla Foundation
+- form_urlencoded 1.2.2 (https://github.com/servo/rust-url)
+  Copyright (c) 2013-2016 The rust-url developers
+- futures-channel 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- futures-core 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- futures-io 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- futures-sink 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- futures-task 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- futures-util 0.3.34 (https://github.com/rust-lang/futures-rs)
+  Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- generational-box 0.7.10 (https://github.com/DioxusLabs/dioxus/)
+  Copyright (c) Evan Almloff
+- idna 1.1.0 (https://github.com/servo/rust-url/)
+  Copyright (c) 2013-2025 The rust-url developers
+- idna_adapter 1.2.2 (https://github.com/hsivonen/idna_adapter)
+  Copyright (c) The rust-url developers
+- itoa 1.0.18 (https://github.com/dtolnay/itoa)
+  Copyright (c) David Tolnay <dtolnay@gmail.com>
+- js-sys 0.3.106 (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
+  Copyright (c) 2014 Alex Crichton
+- keyboard-types 0.7.0 (https://github.com/pyfisch/keyboard-types)
+  Copyright (c) 2017 Pyfisch
+- lock_api 0.4.14 (https://github.com/Amanieu/parking_lot)
+  Copyright (c) 2016 The Rust Project Developers
+- logos 0.16.1 (https://github.com/maciejhirsz/logos)
+  Copyright (c) 2018 Maciej Hirsz <maciej.hirsz@gmail.com>
+- longest-increasing-subsequence 0.1.0 (https://github.com/fitzgen/longest-increasing-subsequence)
+  Copyright (c) 2014 Alex Crichton
+- num-traits 0.2.19 (https://github.com/rust-num/num-traits)
+  Copyright (c) 2014 The Rust Project Developers
+- once_cell 1.21.4 (https://github.com/matklad/once_cell)
+  Copyright (c) Aleksey Kladov <aleksey.kladov@gmail.com>
+- parking_lot 0.12.5 (https://github.com/Amanieu/parking_lot)
+  Copyright (c) 2016 The Rust Project Developers
+- parking_lot_core 0.9.12 (https://github.com/Amanieu/parking_lot)
+  Copyright (c) 2016 The Rust Project Developers
+- percent-encoding 2.3.2 (https://github.com/servo/rust-url/)
+  Copyright (c) 2013-2025 The rust-url developers
+- pin-project 1.1.13 (https://github.com/taiki-e/pin-project)
+  Copyright (c) pin-project contributors
+- pin-project-lite 0.2.17 (https://github.com/taiki-e/pin-project-lite)
+  Copyright (c) pin-project-lite contributors
+- rapidfuzz 0.5.0 (https://github.com/maxbachmann/rapidfuzz-rs)
+  Copyright (c) maxbachmann <oss@maxbachmann.de>
+- rustc-hash 1.1.0 (https://github.com/rust-lang-nursery/rustc-hash)
+  Copyright (c) The Rust Project Developers
+- rustc-hash 2.1.3 (https://github.com/rust-lang/rustc-hash)
+  Copyright (c) The Rust Project Developers
+- scopeguard 1.2.0 (https://github.com/bluss/scopeguard)
+  Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
+- send_wrapper 0.6.0 (https://github.com/thk1/send_wrapper)
+  Copyright (c) Thomas Keh
+- serde 1.0.229 (https://github.com/serde-rs/serde)
+  Copyright (c) Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+- serde_core 1.0.229 (https://github.com/serde-rs/serde)
+  Copyright (c) Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+- serde_json 1.0.154 (https://github.com/serde-rs/json)
+  Copyright (c) serde_json contributors
+- serde-wasm-bindgen 0.6.5 (https://github.com/RReverser/serde-wasm-bindgen)
+  Copyright (c) 2019 Cloudflare, Inc.
+- slab 0.4.12 (https://github.com/tokio-rs/slab)
+  Copyright (c) 2019 Carl Lerche
+- sledgehammer_bindgen 0.6.0 (https://github.com/demonthos/sledgehammer_bindgen/)
+  Copyright (c) Evan Almloff <ealmlof1@stumail.jccc.edu>
+- sledgehammer_utils 0.3.1 (https://github.com/demonthos/sledgehammer_utils/)
+  Copyright (c) Evan Almloff <ealmlof1@stumail.jccc.edu>
+- smallvec 1.16.4 (https://github.com/servo/rust-smallvec)
+  Copyright (c) 2018 The Servo Project Developers
+- stable_deref_trait 1.2.1 (https://github.com/storyyeller/stable_deref_trait)
+  Copyright (c) 2017 Robert Grosse
+- subsecond 0.7.10 (https://github.com/DioxusLabs/dioxus/tree/main/packages/subsecond)
+  Copyright (c) Jonathan Kelley
+- subsecond-types 0.7.10 (https://github.com/DioxusLabs/dioxus/tree/main/packages/subsecond)
+  Copyright (c) Jonathan Kelley
+- thiserror 2.0.21 (https://github.com/dtolnay/thiserror)
+  Copyright (c) David Tolnay <dtolnay@gmail.com>
+- tracing 0.1.44 (https://github.com/tokio-rs/tracing)
+  Copyright (c) 2019 Tokio Contributors
+- tracing-core 0.1.36 (https://github.com/tokio-rs/tracing)
+  Copyright (c) 2019 Tokio Contributors
+- unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
+  Copyright (c) David Tolnay <dtolnay@gmail.com>
+- url 2.5.8 (https://github.com/servo/rust-url)
+  Copyright (c) 2013-2025 The rust-url developers
+- utf8_iter 1.0.4 (https://github.com/hsivonen/utf8_iter)
+  Copyright Mozilla Foundation
+- warnings 0.2.1 (https://github.com/dioxuslabs/warnings)
+  Copyright (c) Evan Almloff <evanalmloff@gmail.com>
+- wasm-bindgen 0.2.129 (https://github.com/wasm-bindgen/wasm-bindgen)
+  Copyright (c) 2014 Alex Crichton
+- wasm-bindgen-futures 0.4.79 (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures)
+  Copyright (c) 2014 Alex Crichton
+- wasm-bindgen-shared 0.2.129 (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
+  Copyright (c) 2014 Alex Crichton
+- wasm-streams 0.4.2 (https://github.com/MattiasBuelens/wasm-streams/)
+  Copyright (c) Mattias Buelens <mattias@buelens.com>
+- web-sys 0.3.106 (https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys)
+  Copyright (c) 2014 Alex Crichton
+- winnow 1.0.4 (https://github.com/winnow-rs/winnow)
+  Copyright (c) winnow contributors
+- zmij 1.0.23 (https://github.com/dtolnay/zmij)
+  Copyright (c) David Tolnay <dtolnay@gmail.com>
+
+MIT License Text:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+3. COMPILED WEBASSEMBLY RUST DEPENDENCIES — UNICODE-3.0 (16 crates)
+-------------------------------------------------------------------------------
+
+Applies to:
+- icu_collections 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_locale_core 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_normalizer 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_normalizer_data 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_properties 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_properties_data 2.4.0 (https://github.com/unicode-org/icu4x)
+- icu_provider 2.4.0 (https://github.com/unicode-org/icu4x)
+- litemap 0.8.3 (https://github.com/unicode-org/icu4x)
+- potential_utf 0.1.6 (https://github.com/unicode-org/icu4x)
+- tinystr 0.8.5 (https://github.com/unicode-org/icu4x)
+- writeable 0.6.4 (https://github.com/unicode-org/icu4x)
+- yoke 0.8.4 (https://github.com/unicode-org/icu4x)
+- zerofrom 0.1.8 (https://github.com/unicode-org/icu4x)
+- zerotrie 0.2.5 (https://github.com/unicode-org/icu4x)
+- zerovec 0.11.9 (https://github.com/unicode-org/icu4x)
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 2020-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+SPDX-License-Identifier: Unicode-3.0
+
+—
+
+Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
+ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+
+Applies to:
+- unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.

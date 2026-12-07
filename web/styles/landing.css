@@ -1244,6 +1244,18 @@ html[data-home-reveal="ready"] {
     line-height: 1.6;
     color: var(--text-muted);
   }
+
+  & a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+    transition: color 150ms ease;
+
+    &:hover,
+    &:focus-visible {
+      color: var(--text-primary);
+    }
+  }
 }
 
 @media (max-width: 1120px) {

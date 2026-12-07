@@ -53,6 +53,7 @@ jobs:
         working-directory: web
         run: |
           bun install --frozen-lockfile
+          bun run licenses:wasm
           bun run build
 
       - name: Upload GitHub Pages artifact

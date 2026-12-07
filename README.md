@@ -5,46 +5,152 @@
 <h1 align="center">YGOCardCompiler</h1>
 
 <p align="center">
-  Interactive Yu-Gi-Oh! card effect analyzer, ruling query engine, 2D mechanic visualizer, and Duelist Bootcamp built in Rust &amp; WebAssembly.
+  Interactive Yu-Gi-Oh! card effect analyzer, ruling query engine, 2D duel mechanic visualizer, archetype explorer, and Duelist Bootcamp built in Rust &amp; WebAssembly.
 </p>
 
 <p align="center">
-  <a href="https://ygocardcompiler.site"><strong>Live Site: ygocardcompiler.site</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml">CI Status</a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml">Pages Deployment</a>
+  <a href="https://ygocardcompiler.site">
+    <img src="https://img.shields.io/badge/Live%20Site-ygocardcompiler.site-0ea5e9?style=flat-square&logo=googlechrome&logoColor=white" alt="Live Site: ygocardcompiler.site" />
+  </a>
+  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/ci.yml?branch=main&label=CI&style=flat-square&logo=githubactions&logoColor=white" alt="CI Status" />
+  </a>
+  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/sync-cards.yml?branch=main&label=Pages%20Deploy&style=flat-square&logo=githubpages&logoColor=white" alt="Pages Deployment Status" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square" alt="License: AGPL-3.0-only" />
+  </a>
+  <a href="./rust-toolchain.toml">
+    <img src="https://img.shields.io/badge/Rust-1.100.1-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100.1" />
+  </a>
+  <a href="./crates/ygo-psct-wasm">
+    <img src="https://img.shields.io/badge/WASM-Dioxus%200.7-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WebAssembly with Dioxus 0.7" />
+  </a>
+  <a href="https://ygocardcompiler.site/browse">
+    <img src="https://img.shields.io/badge/Card%20Corpus-14%2C139%20cards%20%C2%B7%20730%20archetypes-10b981?style=flat-square" alt="Card Corpus: 14,139 cards and 730 archetypes" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://ygocardcompiler.site">
+    <img src="web/public/images/home/effect-breakdown.webp" alt="YGOCardCompiler PSCT Effect Breakdown" width="900" />
+  </a>
 </p>
 
 ---
 
 ## Features
 
-- **PSCT Syntax Highlighting & OCG Formatting** — Parses dense English card lore into structured blocks: Summoning Materials, Summoning Conditions, OCG-style numbered effects (`①`, `②`, `③`), modal bullet choices (`●`), and Once-Per-Turn (OPT) restrictions. Highlights Activation Conditions (`:`), Costs & Targeting (`;`), and Resolution sub-clauses connected by PSCT conjunctions (`, and if you do,`, `, then`, `, also`, `, also, after that`).
-- **Closed-World NER & Entity Disambiguation** — Uses an `aho-corasick` leftmost-longest automaton with contextual token lookahead to distinguish specific card mentions (`"Dark Magician"`), archetypes (`"Dark Magician" monster`), tokens, counters, zones, actions, and stat filters.
-- **Ruling-Accurate Card Requirement Resolver** — Evaluates card requirement spans against an in-memory database of 14,000+ cards while respecting official Konami rulings (such as *The Eye of Timaeus* archetype-vs-card mention distinction).
-- **Interactive 2D Mechanic Visualizer** — Extracts semantic action frames (`VisualStep`) from each Cost and Resolution clause to animate zone transitions (`Hand → GY`, `Deck → Hand`, `Field → Banished`, `Extra Deck → Monster Zone`) on an interactive 2D SVG duel board.
-- **Vector SVG Card Renderer & Custom Card Studio** — Generates high-resolution Series-10 vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) across all frame types (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap) with live custom card text testing and Service Worker-cached artwork.
-- **Duelist Bootcamp** — Guided interactive modules covering PSCT punctuation, chains, timing windows, summoning mechanics, and card anatomy.
+- **PSCT Syntax Highlighting & OCG Formatting** — Compiles dense English Problem-Solving Card Text (PSCT) into structured blocks: Summoning Materials, Summoning Conditions, OCG-style numbered effects (`①`, `②`, `③`), modal bullet choices (`●`), Once-Per-Turn (OPT/HOPT) restrictions, and a dedicated Lingering Effects summary. Color-codes Activation Conditions (`:`), Costs & Targeting (`;`), Resolution sub-clauses, and PSCT conjunctions (`, and if you do,`, `, then`, `, also`, `, also, after that`).
+- **Closed-World NER & Ruling-Accurate Card Matches** — Uses an `aho-corasick` leftmost-longest automaton with contextual token lookahead to distinguish specific card mentions (`"Dark Magician"`), archetypes (`"Dark Magician" monster`), tokens, counters, zones, actions, and stat filters. Click any card mention, type, or requirement phrase to resolve every legal match across **14,139 cards** while respecting official Konami rulings (such as *The Eye of Timaeus* archetype-vs-card mention rules).
+- **Interactive 2D Duel Board Playthrough** — Extracts semantic action frames (`VisualStep`) from every Cost and Resolution clause and plays them back on an animated two-player SVG duel board complete with LP gauges, phase tracker, zone transitions (`Hand → GY`, `Deck → Hand`, `Field → Banished`, `Extra Deck → Monster Zone`), continuous auras/floodgates, and effect/modal branch switching.
+- **Card Browser & Master Duel Metadata** — Full-bleed fuzzy search powered by `rapidfuzz`, multi-facet filtering, sorting, hover effect summaries, Master Duel rarity emblems (`UR` / `SR` / `R` / `N`), banlist badges, and TCG/Master Duel popularity rankings.
+- **Archetype Explorer** — Browse all **730 archetypes and card series** with interactive member and support card grids.
+- **Vector SVG Card Renderer & Custom Card Studio** — Renders high-resolution Series-10 vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) with `yugilife` color-grading across every frame type (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap). Draft or tweak custom card text in real time with instant PSCT breakdown and 2D board previews.
+- **Duelist Bootcamp** — Guided interactive learning hub organized into **6 modules** (*Anatomy*, *Chains & Timing*, *Board & Phases*, *Extra Deck & Pendulum*, *Rulings & Limits*, and *Glossary*) with **37 visual lessons** and **140 searchable glossary terms**.
+- **Keyboard-First Navigation & Offline Caching** — Global shortcuts (`/`, `?`, `Esc`), 2D grid navigation, workspace tab switching, board playback controls, Service Worker artwork caching, and IndexedDB binary snapshot storage.
 
-## Workspace Structure
+## Visual Tour
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/board-playthrough-800w.webp" alt="2D Duel Board Playthrough" />
+      <br /><sub><strong>Interactive 2D Duel Board Playthrough</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/card-matches-800w.webp" alt="Ruling-Accurate Card Matches" />
+      <br /><sub><strong>Ruling-Accurate Card Matches</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/archetype-explorer-800w.webp" alt="Archetype Explorer" />
+      <br /><sub><strong>Archetype Explorer (730 Archetypes)</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/card-browser-800w.webp" alt="Card Browser with Rarity & Banlist Badges" />
+      <br /><sub><strong>Card Browser &amp; Master Duel Metadata</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/custom-studio-800w.webp" alt="Custom Card Studio" />
+      <br /><sub><strong>Vector SVG Renderer &amp; Custom Card Studio</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="web/public/images/home/duelist-bootcamp-800w.webp" alt="Duelist Bootcamp" />
+      <br /><sub><strong>Duelist Bootcamp (6 Modules · 37 Lessons · 140 Terms)</strong></sub>
+    </td>
+  </tr>
+</table>
+
+## Architecture & Compiler Pipeline
+
+All card-effect semantics are computed exclusively in the pure-Rust compiler (`ygo-psct-core`), while the WebAssembly frontend (`ygo-psct-wasm`) strictly renders the emitted structured IR with zero card-text re-parsing:
+
+1. **Pass 1 — Structural Splitter (`splitter.rs`)**: Segments raw card lore into Pendulum/Monster boxes, Summoning Materials, Summoning Conditions, OCG numbered effects, modal bullet branches, and OPT/HOPT clauses.
+2. **Pass 2 — PSCT Clause Parser (`lexer.rs`, `parser.rs`)**: Lexes (`logos`) and parses (`winnow`) each effect into Activation Conditions (`:`), Costs & Targets (`;`), Resolution clauses, PSCT conjunctions, and lingering restrictions.
+3. **Pass 3A — Closed-World NER & Requirement Query (`ner.rs`, `query.rs`, `entity_query.rs`)**: Disambiguates card names, archetypes, stats, zones, and filters, then compiles clickable requirement queries against the in-memory `CardIndex`.
+4. **Pass 3B & Pass 4 — Visualizer IR & Gist (`visualizer.rs`, `board_route.rs`, `board_aura.rs`, `gist.rs`)**: Emits deterministic 2D board transitions, zone routes, continuous aura/floodgate scopes, and concise plain-language card gists.
+
+### Workspace Structure
 
 ```text
 YGOCardCompiler/
 ├── crates/
-│   ├── ygo-psct-core/    # Pure-Rust 4-pass PSCT compiler, NER, query engine, visualizer, gist & SVG layout
-│   ├── ygo-psct-wasm/    # Dioxus 0.7 WebAssembly UI application
+│   ├── ygo-psct-core/    # Pure-Rust 4-pass PSCT compiler, NER, query engine, visualizer, gist & SVG renderer
+│   ├── ygo-psct-wasm/    # Dioxus 0.7 WebAssembly UI application & client-side router
 │   ├── sync-assets/      # CLI builder for BabelCDB/strings.conf ingestion, popularity ranks & parser gates
-│   └── oracle-report/    # 32-bit CDB & Lua 5.4 AST oracle compliance evaluator and HTML report CLI
-├── web/                  # Vite static shell, Service Worker artwork cache & IndexedDB snapshot bridge
-└── tests/                # Golden ruling snapshot tests & full-corpus oracle verification
+│   └── oracle-report/    # 32-bit CDB & Lua 5.4 AST oracle compliance evaluator and HTML dashboard CLI
+├── web/                  # Vite 5 + TypeScript 5.6 shell, Service Worker artwork cache & IndexedDB bridge
+└── tests/                # Core unit, archetype, gist, golden ruling, visual similarity & oracle corpus tests
+```
+
+### Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Compiler & Core** | Rust `1.100.1`, `logos`, `winnow`, `aho-corasick`, `rapidfuzz`, `bincode`, `bitflags` |
+| **Frontend & WASM** | Dioxus `0.7.10`, `wasm-bindgen`, `wasm-opt` (`-Oz` + Brotli), Vite `5.4`, TypeScript `5.6`, Bun |
+| **Verification & Tooling** | `oracle-report`, `full_moon` (Lua 5.4 AST), `cargo-nextest`, `insta`, `proptest`, Biome `2.5.15` |
+| **Data & Deployment** | ProjectIgnis (`BabelCDB`, `Distribution`, `DeltaBagooska`, `CardScripts`), GitHub Actions → GitHub Pages (`ygocardcompiler.site`) |
+
+## Oracle Compliance Verification (`oracle-report`)
+
+`crates/oracle-report` validates compiler accuracy across the Modern PSCT corpus against two independent upstream oracles, enforced via ratchet watermarks:
+
+- **32-bit CDB `EngineCategory` Oracle**: Checks compiler passes 1–4 against EDOPro `cards.cdb` category bitmasks plus cross-pass and structural invariants.
+- **9-Dimension Lua 5.4 AST Zone & Controller Oracle**: Parses official EDOPro Lua scripts (`ProjectIgnis/CardScripts` via `full_moon`) to cross-check activation ranges, aura scopes, cost/target/resolution zones, target controllers, and directed board transitions.
+
+```bash
+# 32-bit CDB oracle executive summary & pattern clusters
+cargo run --release --bin oracle-report -- --summary
+cargo run --release --bin oracle-report -- --cluster
+
+# Generate self-contained interactive HTML dashboards
+cargo run --release --bin oracle-report -- --html target/oracle-report/index.html
+
+# 9-dimension Lua 5.4 AST zone & controller oracle (requires data/card-scripts)
+git clone --depth 1 https://github.com/ProjectIgnis/CardScripts.git data/card-scripts
+cargo run --release --bin oracle-report -- --lua-zone
+cargo run --release --bin oracle-report -- --lua-zone --html target/oracle-report/lua-zone.html
 ```
 
 ## Quick Start
 
+### Prerequisites
+
+- **Rust `1.100.1`** with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target (managed automatically via `rust-toolchain.toml`)
+- **`wasm-bindgen-cli`** matching the `wasm-bindgen` version in `Cargo.lock`
+- **`wasm-opt`** (from [Binaryen](https://github.com/WebAssembly/binaryen))
+- **`cargo-nextest`** (for Rust test runs) and **`biome`** (`2.5.15`)
+- **[Bun](https://bun.sh)** (used for all frontend scripts and tests; Node/npm are not required)
+
 ### 1. Bootstrap Card Database Assets
 
-Upstream ProjectIgnis databases (`data/`) and compiled binary snapshots (`web/public/data/*.bin`) are not committed to Git. Fetch them and build the local binary index:
+Upstream ProjectIgnis databases (`data/`) and compiled binary snapshots (`web/public/data/*.bin`) are not committed to Git. Download the upstream files and build the local binary index:
 
 ```bash
 mkdir -p data
@@ -59,9 +165,7 @@ cargo run --release --bin sync-assets -- \
   --output-dir web/public/data
 ```
 
-### 2. Build the WebAssembly Application & Run the Dev Server
-
-Prerequisites: Rust (`wasm32-unknown-unknown` target), `wasm-bindgen-cli` (matching `Cargo.lock`), `wasm-opt` (Binaryen), and [Bun](https://bun.sh).
+### 2. Build WebAssembly & Run the Dev Server
 
 ```bash
 cd web
@@ -70,18 +174,24 @@ bun run build:wasm
 bun run dev
 ```
 
-Then open `http://localhost:8080` in your browser.
-
-### 3. Run Tests & Linters
+Open `http://localhost:8080` in your browser. To produce a full static production bundle (including generated WASM third-party license notices):
 
 ```bash
-# Rust workspace tests (via cargo-nextest)
-cargo nextest run --workspace
+cd web
+bun run licenses:wasm
+bun run build
+```
 
-# Frontend tests
+### 3. Run Tests & Quality Checks
+
+```bash
+# Rust workspace test suite (via cargo-nextest)
+cargo nextest run --workspace --cargo-quiet --status-level fail --final-status-level fail
+
+# Frontend test suite
 bun test web/tests/
 
-# Formatting, Clippy (native + wasm32), Biome, and TypeScript checks
+# Full pre-commit gate (formatting, native & wasm32 Clippy, Biome, TypeScript)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p ygo-psct-wasm --target wasm32-unknown-unknown -- -D warnings

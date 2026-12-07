@@ -739,12 +739,8 @@ impl CardSearchFilter {
             return false;
         }
         let selected_abilities = self.card_type_mask & Self::ALL_MONSTER_ABILITIES;
-        if selected_abilities.intersects(CardType::UNION | CardType::GEMINI | CardType::TOON)
-            && !selected_frames.contains(CardType::PENDULUM)
-        {
-            return false;
-        }
-        true
+        !(selected_abilities.intersects(CardType::UNION | CardType::GEMINI | CardType::TOON)
+            && !selected_frames.contains(CardType::PENDULUM))
     }
 
     #[inline]

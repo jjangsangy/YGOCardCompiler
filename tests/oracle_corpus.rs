@@ -13347,24 +13347,24 @@ mod tests {
         assert!(summary_md.contains("9-Dimension Agreement & Ratchet Matrix"));
         assert!(summary_md.contains("Per-Zone & Controller Breakdown"));
 
-        // Verify LuaZoneOracleReport::assert_all_watermarks() runs against the real 10,018-script ModernPsct corpus and panics on regression
-        let modern_report = cached_modern_lua_zone_report();
-        assert_eq!(modern_report.total_evaluated_cards, 10_018);
-        modern_report.assert_all_watermarks();
-        let mut regressed_report = modern_report.clone();
-        regressed_report.exact_dim_matches[0] -= 1;
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            regressed_report.assert_all_watermarks();
-        }))
-        .is_err());
+        // Verify LuaZoneOracleReport::assert_all_watermarks() and corpus-grounded invariants when data/card-scripts is present locally
+        let scripts_root = default_lua_scripts_dir();
+        if scripts_root.join("official").exists() {
+            let modern_report = cached_modern_lua_zone_report();
+            assert_eq!(modern_report.total_evaluated_cards, 10_018);
+            modern_report.assert_all_watermarks();
+            let mut regressed_report = modern_report.clone();
+            regressed_report.exact_dim_matches[0] -= 1;
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                regressed_report.assert_all_watermarks();
+            }))
+            .is_err());
 
-        // Verify corpus-grounded invariants for Defects 1-4 reusing cached ModernPsct records (and single parses only for non-ModernPsct cards)
-        {
+            // Verify corpus-grounded invariants for Defects 1-4 reusing cached ModernPsct records (and single parses only for non-ModernPsct cards)
             use std::borrow::Cow;
             use std::collections::BTreeSet;
             let index = ygo_psct_core::db::CardIndex::try_cached_full_corpus_index()
                 .expect("deserialize cards-index.bin");
-            let scripts_root = default_lua_scripts_dir();
             let global_libs = load_cached_global_lua_libraries(&scripts_root);
             let get_lua_prof = |card_id: u32| -> Cow<'_, CardZoneProfile> {
                 if let Ok(pos) = modern_report

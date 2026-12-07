@@ -491,6 +491,8 @@ pub enum Token {
     ActionVerb(ActionVerbToken),
 
     // --- Catch-all Word ---
+    // `logos` permits multiple `#[regex]` attributes on one variant; Clippy 1.100+ flags shared callback/priority items as duplicated.
+    #[allow(clippy::duplicated_attributes)]
     #[regex(r#"[\x21-\x7E&&[^:;.,/+()"?*]]+"#, lex_word_tail, priority = 1)]
     #[regex(r"[^\x00-\x7F●]", lex_word_tail, priority = 1)]
     Word,

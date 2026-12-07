@@ -263,6 +263,8 @@ impl FromStr for RequirementPresetKey {
 }
 
 /// Typed application routes powered by Dioxus Router (`#[derive(Routable)]`).
+// Dioxus 0.7's `Routable` derive expansion triggers `unreachable_code` on Rust 1.100+.
+#[allow(unreachable_code)]
 #[derive(Routable, Clone, PartialEq, Eq, Debug)]
 #[rustfmt::skip]
 pub enum Route {

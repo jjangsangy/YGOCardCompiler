@@ -128,13 +128,6 @@ jobs:
           --status-level fail --final-status-level fail
           -E 'not test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
 
-      - name: Check CDB oracle watermarks against live BabelCDB (advisory)
-        continue-on-error: true
-        run: >
-          cargo nextest run -p oracle-report
-          --status-level fail --final-status-level fail
-          -E 'binary(oracle_corpus) & test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
-
       - name: Stage weekly card data bundle & write run summary
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

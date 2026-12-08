@@ -89,6 +89,8 @@ pub fn CardTileView(
         name_cls,
         sub_cls,
         badge_size,
+        tile_priority,
+        thumb_fetch_priority,
     ) = match variant {
         CardTileVariant::CorpusList { is_selected } => (
             if is_selected {
@@ -104,6 +106,8 @@ pub fn CardTileView(
             "card-list-name mdm-tile-name",
             "card-list-sub mdm-tile-sub",
             "16",
+            "browse",
+            "auto",
         ),
         CardTileVariant::RequirementPill | CardTileVariant::Drawer => (
             format!("req-card-pill mdm-card-tile frame-border-{frame_lower}"),
@@ -115,6 +119,8 @@ pub fn CardTileView(
             "req-pill-name mdm-tile-name",
             "req-pill-sub mdm-tile-sub",
             "15",
+            "tile",
+            "low",
         ),
     };
 
@@ -154,6 +160,8 @@ pub fn CardTileView(
                     "data-artwork-state": "{initial_art_state}",
                     "data-loaded-artwork-url": "{loaded_art_url}",
                     "data-loaded-card-id": "{loaded_card_id}",
+                    "data-priority": "{tile_priority}",
+                    "fetchpriority": "{thumb_fetch_priority}",
                     alt: "{card.name}",
                     decoding: "async",
                     width: "{thumb_size}",
@@ -177,6 +185,9 @@ pub fn CardTileView(
                         class: "ui-attribute-orb-badge mdm-tile-stat-icon",
                         src: "{resolve_ui_orb_asset_url(card.card_type_bits, card.attribute_bits)}",
                         alt: "",
+                        loading: "lazy",
+                        decoding: "async",
+                        "fetchpriority": "low",
                         width: "{badge_size}",
                         height: "{badge_size}",
                     }
@@ -186,6 +197,9 @@ pub fn CardTileView(
                             "data-property-icon": "{p_name}",
                             src: "{p_icon}",
                             alt: "{p_name}",
+                            loading: "lazy",
+                            decoding: "async",
+                            "fetchpriority": "low",
                             width: "{badge_size}",
                             height: "{badge_size}",
                         }
@@ -193,6 +207,79 @@ pub fn CardTileView(
                     span { "{subtitle}" }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::card_hover_preview::tests::TestDom;
+    use dioxus::dioxus_core::VirtualDom;
+    use ygo_psct_core::db::CardIndex;
+
+    #[derive(Routable, Clone, PartialEq)]
+    enum TestTileRoute {
+        #[route("/")]
+        Home {},
+    }
+
+    #[component]
+    fn Home() -> Element {
+        let index = CardIndex::cached_corpus_index();
+        let card = CardSummary::from(index.get_card(89631139).expect("Blue-Eyes White Dragon"));
+        rsx! {
+            div { id: "browse-wrap",
+                CardTileView {
+                    card: card.clone(),
+                    variant: CardTileVariant::CorpusList { is_selected: false },
+                    load_artwork: true,
+                    to: TestTileRoute::Home {},
+                }
+            }
+            div { id: "req-wrap",
+                CardTileView {
+                    card: card.clone(),
+                    variant: CardTileVariant::RequirementPill,
+                    load_artwork: true,
+                    to: TestTileRoute::Home {},
+                }
+            }
+            div { id: "drawer-wrap",
+                CardTileView {
+                    card,
+                    variant: CardTileVariant::Drawer,
+                    load_artwork: true,
+                    to: TestTileRoute::Home {},
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_tile_emits_expected_priority_and_fetchpriority_by_variant() {
+        #[component]
+        fn Harness() -> Element {
+            rsx! { Router::<TestTileRoute> {} }
+        }
+
+        let mut vdom = VirtualDom::new(Harness);
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let browse_root = dom.find_by_attr(0, "id", Some("browse-wrap"))[0];
+        let browse_img = dom.find_by_class(browse_root, "card-list-thumb")[0];
+        assert_eq!(dom.attr(browse_img, "data-priority"), Some("browse"));
+        assert_eq!(dom.attr(browse_img, "fetchpriority"), Some("auto"));
+
+        for (wrap_id, expected_priority) in [("req-wrap", "tile"), ("drawer-wrap", "tile")] {
+            let root = dom.find_by_attr(0, "id", Some(wrap_id))[0];
+            let thumb = dom.find_by_class(root, "req-pill-thumb")[0];
+            assert_eq!(dom.attr(thumb, "data-priority"), Some(expected_priority));
+            assert_eq!(dom.attr(thumb, "fetchpriority"), Some("low"));
+            let orb = dom.find_by_class(root, "ui-attribute-orb-badge")[0];
+            assert_eq!(dom.attr(orb, "fetchpriority"), Some("low"));
+            assert_eq!(dom.attr(orb, "loading"), Some("lazy"));
         }
     }
 }

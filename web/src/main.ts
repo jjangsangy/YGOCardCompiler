@@ -358,7 +358,9 @@ export function startBackgroundPreload(
   }
 
   if (!popularityTelemetryPromise) {
-    const p = loadLocalPopularityWithCache(priority)
+    // Popularity rankings are optional browse-sort metadata; keep at low priority
+    // so they never contend with critical WASM or cards-index.bin boot fetches.
+    const p = loadLocalPopularityWithCache("low")
       .then((res) => {
         if (res.sidecarBytes && res.sidecarBytes.byteLength > 0) {
           resolvedPopularityBytes = res.sidecarBytes;

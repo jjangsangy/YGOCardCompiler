@@ -16,8 +16,20 @@ export const MAX_CARDS_PER_SECOND = 15;
 export const RATE_LIMIT_WINDOW_MS = 1000;
 export const MIN_REQUEST_SPACING_MS = 67; // ceil(1000 / 15) = 67ms -> strictly <= 15 cards/sec
 export const MAX_PAGE_DOWNLOAD_CARDS = 256;
+export const HERO_GATE_MAX_WAIT_MS = 1200;
 export const ARTWORK_CACHE_STORAGE_NAME = "ygo-ygoprodeck-artwork-v1";
 export const ARTWORK_LOCAL_STORAGE_KEY = "ygo-ygoprodeck-cached-urls-v1";
+
+export const ArtworkPriority = {
+  Hero: 0,
+  Hover: 1,
+  BrowseVisible: 2,
+  TileVisible: 3,
+  TileDeferred: 4,
+} as const;
+
+export type ArtworkPriorityLevel =
+  (typeof ArtworkPriority)[keyof typeof ArtworkPriority];
 
 export type ArtworkLoadingState =
   | "loading"
@@ -38,21 +50,94 @@ export interface RateLimiterTelemetry {
   fallbackCount: number;
   inWindowCount: number;
   pendingQueueLength: number;
+  deferredQueueLength: number;
+  heroGateBlockedCount: number;
   recentDispatchTimestamps: number[];
 }
 
 interface QueuedArtworkTask {
   url: string;
   elements: Set<Element>;
-  priority: number;
+  priority: ArtworkPriorityLevel;
+  cacheCheckStarted: boolean;
   cacheCheckSettled: boolean;
 }
 
 interface InFlightArtworkEntry {
   url: string;
   elements: Set<Element>;
+  priority: ArtworkPriorityLevel;
+  startedAtMs: number;
   activeListeners: number;
   settled: boolean;
+}
+
+interface PriorityIdleWaiter {
+  maxPriority: ArtworkPriorityLevel;
+  resolve: () => void;
+  timerId: ReturnType<typeof setTimeout> | null;
+}
+
+export function resolveElementArtworkPriority(
+  el: Element,
+  isVisibleInViewport = true,
+): ArtworkPriorityLevel {
+  const raw = el.getAttribute("data-priority");
+  if (raw === "hero") return ArtworkPriority.Hero;
+  if (raw === "hover") return ArtworkPriority.Hover;
+  if (raw === "browse") {
+    return isVisibleInViewport
+      ? ArtworkPriority.BrowseVisible
+      : ArtworkPriority.TileDeferred;
+  }
+  if (raw === "tile") {
+    return isVisibleInViewport
+      ? ArtworkPriority.TileVisible
+      : ArtworkPriority.TileDeferred;
+  }
+  return isVisibleInViewport
+    ? ArtworkPriority.TileVisible
+    : ArtworkPriority.TileDeferred;
+}
+
+function fetchPriorityForArtworkPriority(
+  priority: ArtworkPriorityLevel,
+): "high" | "auto" | "low" {
+  if (priority <= ArtworkPriority.Hover) return "high";
+  if (priority === ArtworkPriority.BrowseVisible) return "auto";
+  return "low";
+}
+
+function isHtmlImageElement(el: Element): el is HTMLImageElement {
+  return (
+    typeof HTMLImageElement !== "undefined" && el instanceof HTMLImageElement
+  );
+}
+
+/**
+ * SVG `<image>` elements default to `Low` network priority in Chromium and do not
+ * support the HTML `fetchpriority` attribute. Injecting a single reusable
+ * `<link rel="preload" as="image" fetchpriority="high">` upgrades the active Hero
+ * artwork request to `High` priority in the same no-cors cache partition.
+ */
+function promoteSvgHeroImagePriority(url: string): void {
+  if (typeof document === "undefined" || !document.head || !url) {
+    return;
+  }
+  const existing = document.getElementById("ygo-hero-art-preload");
+  if (existing instanceof HTMLLinkElement) {
+    if (existing.getAttribute("href") === url) {
+      return;
+    }
+    existing.remove();
+  }
+  const link = document.createElement("link");
+  link.id = "ygo-hero-art-preload";
+  link.rel = "preload";
+  link.as = "image";
+  link.setAttribute("fetchpriority", "high");
+  link.href = url;
+  document.head.appendChild(link);
 }
 
 function isValidCachedArtworkResponse(response: Response | undefined): boolean {
@@ -118,12 +203,15 @@ export class YgoProDeckRateLimiter {
   private memoryCache = new Map<string, string>();
   private elementCleanup = new WeakMap<Element, () => void>();
   private elementTaskUrl = new WeakMap<Element, string>();
+  private elementVisibility = new WeakMap<Element, boolean>();
   private elementWrappers = new WeakMap<
     Element,
     { wrap: Element | null; svg: Element | null }
   >();
-  private timerId: number | null = null;
-  private persistTimerId: number | null = null;
+  private timerId: ReturnType<typeof setTimeout> | null = null;
+  private timerKind: "rate-limit" | "hero-gate" | null = null;
+  private persistTimerId: ReturnType<typeof setTimeout> | null = null;
+  private idleWaiters: PriorityIdleWaiter[] = [];
   private pumpScheduled = false;
   private batchDepth = 0;
   private dispatchedCount = 0;
@@ -132,8 +220,17 @@ export class YgoProDeckRateLimiter {
   private memoryCacheHits = 0;
   private persistentCacheHits = 0;
   private fallbackCount = 0;
+  private heroGateBlockedCount = 0;
+  private readonly minSpacingMs: number;
+  private readonly heroGateMaxWaitMs: number;
 
-  constructor() {
+  constructor(options?: {
+    minSpacingMs?: number;
+    heroGateMaxWaitMs?: number;
+  }) {
+    this.minSpacingMs = options?.minSpacingMs ?? MIN_REQUEST_SPACING_MS;
+    this.heroGateMaxWaitMs =
+      options?.heroGateMaxWaitMs ?? HERO_GATE_MAX_WAIT_MS;
     this.hydrateFromPersistentStorage();
   }
 
@@ -233,9 +330,9 @@ export class YgoProDeckRateLimiter {
       return;
     }
     if (this.persistTimerId !== null) {
-      window.clearTimeout(this.persistTimerId);
+      globalThis.clearTimeout(this.persistTimerId);
     }
-    this.persistTimerId = window.setTimeout(() => {
+    this.persistTimerId = globalThis.setTimeout(() => {
       this.flushCachedUrlsToLocalStorage();
     }, 200);
   }
@@ -271,6 +368,148 @@ export class YgoProDeckRateLimiter {
           this.applyResolvedArtworkToElement(el, url, resolvedUrl);
         }
       }
+      this.notifyIdleWaiters();
+    }
+  }
+
+  private getElementPriority(el: Element): ArtworkPriorityLevel {
+    const isVisible = this.elementVisibility.get(el) ?? true;
+    return resolveElementArtworkPriority(el, isVisible);
+  }
+
+  private recomputeTaskPriority(task: QueuedArtworkTask): ArtworkPriorityLevel {
+    let best: ArtworkPriorityLevel = ArtworkPriority.TileDeferred;
+    for (const el of task.elements) {
+      const p = this.getElementPriority(el);
+      if (p < best) {
+        best = p;
+      }
+    }
+    task.priority = best;
+    return best;
+  }
+
+  private clearPumpTimer(onlyKind?: "rate-limit" | "hero-gate"): void {
+    if (this.timerId === null) {
+      return;
+    }
+    if (onlyKind && this.timerKind !== onlyKind) {
+      return;
+    }
+    globalThis.clearTimeout(this.timerId);
+    this.timerId = null;
+    this.timerKind = null;
+  }
+
+  private schedulePumpTimer(
+    delayMs: number,
+    kind: "rate-limit" | "hero-gate",
+  ): void {
+    this.clearPumpTimer();
+    this.timerKind = kind;
+    this.timerId = globalThis.setTimeout(() => {
+      this.timerId = null;
+      this.timerKind = null;
+      this.pumpQueue();
+    }, Math.max(1, Math.ceil(delayMs)));
+  }
+
+  private getActiveHeroGateWaitMs(now: number): number {
+    let maxRemaining = 0;
+    for (const entry of this.inFlightUrls.values()) {
+      if (!entry.settled && entry.priority === ArtworkPriority.Hero) {
+        const remaining = this.heroGateMaxWaitMs - (now - entry.startedAtMs);
+        if (remaining > maxRemaining) {
+          maxRemaining = remaining;
+        }
+      }
+    }
+    return maxRemaining;
+  }
+
+  private onInFlightEntrySettled(entry: InFlightArtworkEntry): void {
+    if (entry.priority === ArtworkPriority.Hero) {
+      this.clearPumpTimer("hero-gate");
+      if (this.queuedTasks.size > 0) {
+        this.schedulePumpQueue();
+      }
+    }
+    this.notifyIdleWaiters();
+  }
+
+  public hasActiveWorkAtOrAbove(maxPriority: ArtworkPriorityLevel): boolean {
+    for (const task of this.queuedTasks.values()) {
+      if (
+        task.priority <= maxPriority &&
+        task.priority < ArtworkPriority.TileDeferred
+      ) {
+        return true;
+      }
+    }
+    for (const entry of this.inFlightUrls.values()) {
+      if (
+        !entry.settled &&
+        entry.priority <= maxPriority &&
+        entry.priority < ArtworkPriority.TileDeferred
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasActiveHeroOrHover(): boolean {
+    return this.hasActiveWorkAtOrAbove(ArtworkPriority.Hover);
+  }
+
+  public waitForHeroIdle(timeoutMs = 3000): Promise<void> {
+    return this.waitForPriorityIdle(ArtworkPriority.Hero, timeoutMs);
+  }
+
+  public waitForPriorityIdle(
+    maxPriority: ArtworkPriorityLevel,
+    timeoutMs = 3000,
+  ): Promise<void> {
+    this.pruneDisconnectedElements();
+    if (!this.hasActiveWorkAtOrAbove(maxPriority)) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const waiter: PriorityIdleWaiter = {
+        maxPriority,
+        resolve: () => {
+          if (waiter.timerId !== null) {
+            globalThis.clearTimeout(waiter.timerId);
+            waiter.timerId = null;
+          }
+          resolve();
+        },
+        timerId: null,
+      };
+      if (timeoutMs > 0) {
+        waiter.timerId = globalThis.setTimeout(() => {
+          waiter.timerId = null;
+          const idx = this.idleWaiters.indexOf(waiter);
+          if (idx >= 0) {
+            this.idleWaiters.splice(idx, 1);
+          }
+          resolve();
+        }, timeoutMs);
+      }
+      this.idleWaiters.push(waiter);
+    });
+  }
+
+  private notifyIdleWaiters(): void {
+    if (this.idleWaiters.length === 0) {
+      return;
+    }
+    for (let i = this.idleWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = this.idleWaiters[i];
+      if (!this.hasActiveWorkAtOrAbove(waiter.maxPriority)) {
+        this.idleWaiters.splice(i, 1);
+        waiter.resolve();
+      }
     }
   }
 
@@ -295,7 +534,7 @@ export class YgoProDeckRateLimiter {
     if (this.dispatchTimestamps.length > 0) {
       const newest =
         this.dispatchTimestamps[this.dispatchTimestamps.length - 1];
-      waitSpacing = Math.max(0, newest + MIN_REQUEST_SPACING_MS - now);
+      waitSpacing = Math.max(0, newest + this.minSpacingMs - now);
     }
     return Math.ceil(Math.max(waitWindow, waitSpacing));
   }
@@ -366,6 +605,10 @@ export class YgoProDeckRateLimiter {
       if (queuedTask.elements.size === 0) {
         this.queuedTasks.delete(registeredUrl);
         this.cancelledCount += 1;
+        this.notifyIdleWaiters();
+      } else {
+        this.recomputeTaskPriority(queuedTask);
+        this.notifyIdleWaiters();
       }
     }
 
@@ -374,6 +617,7 @@ export class YgoProDeckRateLimiter {
       if (inFlightEntry.elements.size === 0) {
         inFlightEntry.settled = true;
         this.inFlightUrls.delete(registeredUrl);
+        this.onInFlightEntrySettled(inFlightEntry);
       }
     }
   }
@@ -421,7 +665,7 @@ export class YgoProDeckRateLimiter {
       this.resetElementToFallbackPlaceholder(el, "fallback");
     };
 
-    if (el instanceof HTMLImageElement) {
+    if (isHtmlImageElement(el)) {
       if (el.getAttribute("src") === resolvedUrl && el.complete) {
         if (el.naturalWidth > 0) {
           markLoaded();
@@ -456,14 +700,13 @@ export class YgoProDeckRateLimiter {
       if (currentTarget && currentTarget !== originalUrl) {
         return;
       }
-      const currentAttr =
-        el instanceof HTMLImageElement
-          ? el.getAttribute("src")
-          : el.getAttribute("href");
+      const currentAttr = isHtmlImageElement(el)
+        ? el.getAttribute("src")
+        : el.getAttribute("href");
       if (currentAttr !== resolvedUrl) {
         return;
       }
-      if (el instanceof HTMLImageElement && el.naturalWidth === 0) {
+      if (isHtmlImageElement(el) && el.naturalWidth === 0) {
         settled = true;
         detach();
         markFallback();
@@ -482,10 +725,9 @@ export class YgoProDeckRateLimiter {
       if (currentTarget && currentTarget !== originalUrl) {
         return;
       }
-      const currentAttr =
-        el instanceof HTMLImageElement
-          ? el.getAttribute("src")
-          : el.getAttribute("href");
+      const currentAttr = isHtmlImageElement(el)
+        ? el.getAttribute("src")
+        : el.getAttribute("href");
       if (currentAttr !== resolvedUrl) {
         return;
       }
@@ -506,7 +748,11 @@ export class YgoProDeckRateLimiter {
     el.addEventListener("load", onLoad);
     el.addEventListener("error", onError);
 
-    if (el instanceof HTMLImageElement) {
+    if (isHtmlImageElement(el)) {
+      const fetchPriority = fetchPriorityForArtworkPriority(
+        this.getElementPriority(el),
+      );
+      el.setAttribute("fetchpriority", fetchPriority);
       if (el.getAttribute("src") !== resolvedUrl) {
         el.src = resolvedUrl;
       }
@@ -540,7 +786,7 @@ export class YgoProDeckRateLimiter {
   private applyFallbackToElement(el: Element): void {
     const fallback = el.getAttribute("data-fallback-src");
     if (!fallback) return;
-    if (el instanceof HTMLImageElement) {
+    if (isHtmlImageElement(el)) {
       if (el.getAttribute("src") !== fallback) {
         el.setAttribute("src", fallback);
       }
@@ -550,6 +796,10 @@ export class YgoProDeckRateLimiter {
   }
 
   private checkPersistentCacheAndBypassIfHit(task: QueuedArtworkTask): void {
+    if (task.cacheCheckStarted) {
+      return;
+    }
+    task.cacheCheckStarted = true;
     const { url } = task;
     if (typeof caches === "undefined" || this.isCached(url)) {
       task.cacheCheckSettled = true;
@@ -584,6 +834,7 @@ export class YgoProDeckRateLimiter {
               this.applyResolvedArtworkToElement(el, url, resolvedUrl);
             }
           }
+          this.notifyIdleWaiters();
         }
         this.schedulePumpQueue();
       })
@@ -631,6 +882,7 @@ export class YgoProDeckRateLimiter {
                 this.applyResolvedArtworkToElement(waitingEl, url, url);
               }
             }
+            this.onInFlightEntrySettled(inFlightState);
           }
         } else if (
           !inFlightState.settled &&
@@ -651,6 +903,7 @@ export class YgoProDeckRateLimiter {
               this.resetElementToFallbackPlaceholder(waitingEl, "fallback");
             }
           }
+          this.onInFlightEntrySettled(inFlightState);
         }
       },
       () => {
@@ -665,12 +918,18 @@ export class YgoProDeckRateLimiter {
         if (!inFlightState.settled && inFlightState.activeListeners <= 0) {
           inFlightState.settled = true;
           this.inFlightUrls.delete(url);
+          this.onInFlightEntrySettled(inFlightState);
         }
       },
     );
   }
 
-  private startSingleNetworkFetch(url: string, elements: Set<Element>): void {
+  private startSingleNetworkFetch(
+    url: string,
+    elements: Set<Element>,
+    priority: ArtworkPriorityLevel,
+    startedAtMs: number,
+  ): void {
     let hasActive = false;
     for (const el of elements) {
       if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
@@ -685,16 +944,23 @@ export class YgoProDeckRateLimiter {
         }
       }
       this.cancelledCount += 1;
+      this.notifyIdleWaiters();
       return;
     }
 
     const inFlightState: InFlightArtworkEntry = {
       url,
       elements: new Set<Element>(),
+      priority,
+      startedAtMs,
       activeListeners: 0,
       settled: false,
     };
     this.inFlightUrls.set(url, inFlightState);
+
+    if (priority === ArtworkPriority.Hero) {
+      promoteSvgHeroImagePriority(url);
+    }
 
     for (const el of elements) {
       if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
@@ -705,7 +971,49 @@ export class YgoProDeckRateLimiter {
     }
   }
 
-  public scheduleElement(el: Element): void {
+  public setElementVisibility(el: Element, isVisible: boolean): void {
+    const prev = this.elementVisibility.get(el);
+    this.elementVisibility.set(el, isVisible);
+
+    const url = el.getAttribute("data-artwork-url") || "";
+    if (!url || !el.isConnected) {
+      return;
+    }
+
+    const existingTask = this.queuedTasks.get(url);
+    if (existingTask?.elements.has(el)) {
+      const prevPriority = existingTask.priority;
+      const nextPriority = this.recomputeTaskPriority(existingTask);
+      if (
+        nextPriority < ArtworkPriority.TileDeferred &&
+        !existingTask.cacheCheckStarted
+      ) {
+        this.checkPersistentCacheAndBypassIfHit(existingTask);
+      }
+      if (nextPriority !== prevPriority) {
+        if (nextPriority <= ArtworkPriority.Hover) {
+          this.clearPumpTimer("hero-gate");
+        }
+        this.notifyIdleWaiters();
+        if (nextPriority < ArtworkPriority.TileDeferred) {
+          this.schedulePumpQueue();
+        }
+      }
+      return;
+    }
+
+    if (isVisible && prev !== true) {
+      this.scheduleElement(el, { isVisible: true });
+    }
+  }
+
+  public scheduleElement(
+    el: Element,
+    options?: { isVisible?: boolean },
+  ): void {
+    if (options?.isVisible !== undefined) {
+      this.elementVisibility.set(el, options.isVisible);
+    }
     const url = el.getAttribute("data-artwork-url") || "";
     const cardId = el.getAttribute("data-card-id") || "";
 
@@ -718,10 +1026,9 @@ export class YgoProDeckRateLimiter {
         el.getAttribute("data-loaded-card-id") === cardId &&
         el.getAttribute("data-artwork-state") === "loaded"
       ) {
-        const currentAttr =
-          el instanceof HTMLImageElement
-            ? el.getAttribute("src")
-            : el.getAttribute("href");
+        const currentAttr = isHtmlImageElement(el)
+          ? el.getAttribute("src")
+          : el.getAttribute("href");
         const fallback = el.getAttribute("data-fallback-src");
         if (currentAttr && currentAttr !== fallback) {
           this.setElementArtworkState(el, "loaded");
@@ -732,10 +1039,9 @@ export class YgoProDeckRateLimiter {
       return;
     }
 
-    const currentAttr =
-      el instanceof HTMLImageElement
-        ? el.getAttribute("src")
-        : el.getAttribute("href");
+    const currentAttr = isHtmlImageElement(el)
+      ? el.getAttribute("src")
+      : el.getAttribute("href");
     const expectedUrl = this.memoryCache.get(url) ?? url;
 
     if (
@@ -743,7 +1049,7 @@ export class YgoProDeckRateLimiter {
       (!cardId || el.getAttribute("data-loaded-card-id") === cardId) &&
       currentAttr === expectedUrl
     ) {
-      if (el instanceof HTMLImageElement) {
+      if (isHtmlImageElement(el)) {
         if (el.complete && el.naturalWidth > 0) {
           this.setElementArtworkState(el, "loaded");
           return;
@@ -766,9 +1072,14 @@ export class YgoProDeckRateLimiter {
       return;
     }
 
+    const priority = this.getElementPriority(el);
+
     // 2. In-Flight Coalescing: check before resetting so already-attached elements keep their active fetch
     const inFlightState = this.inFlightUrls.get(url);
     if (inFlightState && !inFlightState.settled) {
+      if (priority < inFlightState.priority) {
+        inFlightState.priority = priority;
+      }
       if (!inFlightState.elements.has(el)) {
         this.cleanupElementListeners(el);
         this.resetElementToFallbackPlaceholder(el, "loading");
@@ -780,35 +1091,54 @@ export class YgoProDeckRateLimiter {
       return;
     }
 
-    const priority = el.getAttribute("data-priority") === "hero" ? 0 : 1;
     const existingTask = this.queuedTasks.get(url);
     if (existingTask) {
       if (existingTask.elements.has(el)) {
-        existingTask.priority = Math.min(existingTask.priority, priority);
+        this.recomputeTaskPriority(existingTask);
         this.setElementArtworkState(el, "loading");
-        return;
+      } else {
+        this.cleanupElementListeners(el);
+        this.resetElementToFallbackPlaceholder(el, "loading");
+        existingTask.elements.add(el);
+        this.elementTaskUrl.set(el, url);
+        this.cacheHits += 1;
+        if (priority < existingTask.priority) {
+          existingTask.priority = priority;
+        }
       }
-      this.cleanupElementListeners(el);
-      this.resetElementToFallbackPlaceholder(el, "loading");
-      existingTask.elements.add(el);
-      this.elementTaskUrl.set(el, url);
-      this.cacheHits += 1;
-      existingTask.priority = Math.min(existingTask.priority, priority);
+      if (
+        existingTask.priority < ArtworkPriority.TileDeferred &&
+        !existingTask.cacheCheckStarted
+      ) {
+        this.checkPersistentCacheAndBypassIfHit(existingTask);
+      }
+      if (existingTask.priority <= ArtworkPriority.Hover) {
+        this.clearPumpTimer("hero-gate");
+      }
     } else {
       this.cleanupElementListeners(el);
       this.resetElementToFallbackPlaceholder(el, "loading");
+      const isDeferred = priority >= ArtworkPriority.TileDeferred;
       const newTask: QueuedArtworkTask = {
         url,
         elements: new Set([el]),
         priority,
-        cacheCheckSettled: typeof caches === "undefined",
+        cacheCheckStarted: false,
+        cacheCheckSettled: !isDeferred && typeof caches === "undefined",
       };
       this.elementTaskUrl.set(el, url);
       this.queuedTasks.set(url, newTask);
-      this.checkPersistentCacheAndBypassIfHit(newTask);
+      if (!isDeferred) {
+        this.checkPersistentCacheAndBypassIfHit(newTask);
+      }
+      if (priority <= ArtworkPriority.Hover) {
+        this.clearPumpTimer("hero-gate");
+      }
     }
 
-    this.schedulePumpQueue();
+    if (priority < ArtworkPriority.TileDeferred) {
+      this.schedulePumpQueue();
+    }
   }
 
   public beginBatch(): void {
@@ -837,7 +1167,7 @@ export class YgoProDeckRateLimiter {
   }
 
   private schedulePumpQueue(): void {
-    if (this.timerId !== null) {
+    if (this.timerId !== null && this.timerKind === "rate-limit") {
       return;
     }
     if (this.batchDepth > 0) {
@@ -858,11 +1188,14 @@ export class YgoProDeckRateLimiter {
   }
 
   private pruneDisconnectedElements(): void {
+    let stateChanged = false;
     for (const [url, task] of this.queuedTasks.entries()) {
+      let taskChanged = false;
       for (const el of task.elements) {
         const currentTargetUrl = el.getAttribute("data-artwork-url");
         if (!el.isConnected || currentTargetUrl !== url) {
           task.elements.delete(el);
+          taskChanged = true;
           if (this.elementTaskUrl.get(el) === url) {
             this.elementTaskUrl.delete(el);
           }
@@ -871,6 +1204,10 @@ export class YgoProDeckRateLimiter {
       if (task.elements.size === 0) {
         this.queuedTasks.delete(url);
         this.cancelledCount += 1;
+        stateChanged = true;
+      } else if (taskChanged) {
+        this.recomputeTaskPriority(task);
+        stateChanged = true;
       }
     }
 
@@ -890,23 +1227,36 @@ export class YgoProDeckRateLimiter {
       if (entry.elements.size === 0) {
         entry.settled = true;
         this.inFlightUrls.delete(inFlightUrl);
+        if (entry.priority === ArtworkPriority.Hero) {
+          this.clearPumpTimer("hero-gate");
+        }
+        stateChanged = true;
       }
+    }
+
+    if (stateChanged) {
+      this.notifyIdleWaiters();
     }
   }
 
   private pumpQueue(): void {
-    if (this.timerId !== null) {
+    if (this.timerId !== null && this.timerKind === "rate-limit") {
       return;
+    }
+    if (this.timerKind === "hero-gate") {
+      this.clearPumpTimer("hero-gate");
     }
 
     this.pruneDisconnectedElements();
 
     // Immediately drain any queued items that are already cached (0ms wait, 0 rate-limiter slots consumed)
+    let drainedFromCache = false;
     for (const [url, task] of this.queuedTasks.entries()) {
       if (this.isCached(url)) {
         this.queuedTasks.delete(url);
         this.cacheHits += 1;
         this.memoryCacheHits += 1;
+        drainedFromCache = true;
         const resolvedUrl = this.memoryCache.get(url) ?? url;
         for (const el of task.elements) {
           if (this.elementTaskUrl.get(el) === url) {
@@ -918,12 +1268,24 @@ export class YgoProDeckRateLimiter {
         }
       }
     }
+    if (drainedFromCache) {
+      this.notifyIdleWaiters();
+    }
 
-    // Select highest-priority settled task (priority 0 Hero Card before priority 1 thumbnails)
+    // Select highest-priority settled active task (Hero 0 -> Hover 1 -> Browse 2 -> TileVisible 3).
+    // TileDeferred (4) tasks stay parked until promoted by IntersectionObserver / visibility.
     let nextTask: QueuedArtworkTask | undefined;
     let hasOtherSettled = false;
+    let highestUnsettledPriority: number = Number.POSITIVE_INFINITY;
+
     for (const task of this.queuedTasks.values()) {
+      if (task.priority >= ArtworkPriority.TileDeferred) {
+        continue;
+      }
       if (!task.cacheCheckSettled) {
+        if (task.priority < highestUnsettledPriority) {
+          highestUnsettledPriority = task.priority;
+        }
         continue;
       }
       if (!nextTask) {
@@ -937,30 +1299,48 @@ export class YgoProDeckRateLimiter {
     }
 
     if (!nextTask) {
+      this.notifyIdleWaiters();
+      return;
+    }
+
+    // Async CacheStorage Race Guard: never let a lower-priority task steal the rate-limiter
+    // slot while a strictly higher-priority task (e.g. Hero/Hover) is still checking CacheStorage.
+    if (nextTask.priority > highestUnsettledPriority) {
       return;
     }
 
     const now = performance.now();
+
+    // Bounded Hero-In-Flight Gate: pause Browse/Tile network fetches while the active Hero card
+    // artwork is still downloading so Hero finishes first without competing on the same pipe.
+    if (nextTask.priority >= ArtworkPriority.BrowseVisible) {
+      const heroGateWaitMs = this.getActiveHeroGateWaitMs(now);
+      if (heroGateWaitMs > 0) {
+        this.heroGateBlockedCount += 1;
+        this.schedulePumpTimer(heroGateWaitMs, "hero-gate");
+        return;
+      }
+    }
+
     const waitMs = this.getNextWaitMs(now);
     if (waitMs <= 0) {
       this.queuedTasks.delete(nextTask.url);
       if (nextTask.elements.size > 0) {
         this.dispatchTimestamps.push(now);
         this.dispatchedCount += 1;
-        this.startSingleNetworkFetch(nextTask.url, nextTask.elements);
+        this.startSingleNetworkFetch(
+          nextTask.url,
+          nextTask.elements,
+          nextTask.priority,
+          now,
+        );
       }
       if (hasOtherSettled) {
         const nextWait = Math.max(1, this.getNextWaitMs(performance.now()));
-        this.timerId = window.setTimeout(() => {
-          this.timerId = null;
-          this.pumpQueue();
-        }, nextWait);
+        this.schedulePumpTimer(nextWait, "rate-limit");
       }
     } else {
-      this.timerId = window.setTimeout(() => {
-        this.timerId = null;
-        this.pumpQueue();
-      }, waitMs);
+      this.schedulePumpTimer(waitMs, "rate-limit");
     }
   }
 
@@ -972,10 +1352,19 @@ export class YgoProDeckRateLimiter {
   public getTelemetry(): RateLimiterTelemetry {
     const now = performance.now();
     this.pruneWindow(now);
+    let activeQueued = 0;
+    let deferredQueued = 0;
+    for (const task of this.queuedTasks.values()) {
+      if (task.priority >= ArtworkPriority.TileDeferred) {
+        deferredQueued += 1;
+      } else {
+        activeQueued += 1;
+      }
+    }
     return {
       maxCardsPerSecond: MAX_CARDS_PER_SECOND,
       maxPageDownloadCards: MAX_PAGE_DOWNLOAD_CARDS,
-      minSpacingMs: MIN_REQUEST_SPACING_MS,
+      minSpacingMs: this.minSpacingMs,
       dispatchedCount: this.dispatchedCount,
       cancelledCount: this.cancelledCount,
       cacheHits: this.cacheHits,
@@ -984,7 +1373,9 @@ export class YgoProDeckRateLimiter {
       memoryCacheSize: this.memoryCache.size,
       fallbackCount: this.fallbackCount,
       inWindowCount: this.dispatchTimestamps.length,
-      pendingQueueLength: this.queuedTasks.size,
+      pendingQueueLength: activeQueued,
+      deferredQueueLength: deferredQueued,
+      heroGateBlockedCount: this.heroGateBlockedCount,
       recentDispatchTimestamps: [...this.dispatchTimestamps],
     };
   }

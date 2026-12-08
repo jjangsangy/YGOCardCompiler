@@ -490,6 +490,7 @@ pub fn CardSvgView(
     } else {
         "ygo-svg-card"
     };
+    let art_priority = if is_hover_preview { "hover" } else { "hero" };
 
     rsx! {
         svg {
@@ -788,7 +789,7 @@ pub fn CardSvgView(
                     "data-loaded-artwork-url": "{loaded_art_url}",
                     "data-loaded-card-id": "{loaded_card_id}",
                     "data-artwork-state": "{initial_art_state}",
-                    "data-priority": "hero",
+                    "data-priority": "{art_priority}",
                     x: "{art.x}",
                     y: "{art.y}",
                     width: "{art.width}",
@@ -1928,6 +1929,14 @@ mod tests {
                 dom.find_by_attr(0, "id", Some(&expected_grad_id)).len(),
                 1,
                 "CardSvgView (is_hover_preview={is_hover}) must define shimmer gradient #{expected_grad_id}"
+            );
+            let expected_priority = if is_hover { "hover" } else { "hero" };
+            let art_img = dom.find_by_class(0, "ygo-card-artwork-image");
+            assert_eq!(art_img.len(), 1);
+            assert_eq!(
+                dom.attr(art_img[0], "data-priority"),
+                Some(expected_priority),
+                "CardSvgView (is_hover_preview={is_hover}) must emit data-priority=\"{expected_priority}\""
             );
         }
     }

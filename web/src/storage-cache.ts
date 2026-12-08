@@ -1,12 +1,16 @@
 import {
   ARTWORK_CACHE_STORAGE_NAME,
+  ArtworkPriority,
+  type ArtworkPriorityLevel,
   type AssetManifest,
+  HERO_GATE_MAX_WAIT_MS,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
   type ManifestArtPointer,
   MIN_REQUEST_SPACING_MS,
   type RateLimiterTelemetry,
   resolveCardArtSliceUrl,
+  resolveElementArtworkPriority,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
   YgoProDeckRateLimiter,
@@ -32,11 +36,14 @@ import {
 export const ART_CACHE_NAME = ARTWORK_CACHE_STORAGE_NAME;
 
 export {
+  ArtworkPriority,
+  type ArtworkPriorityLevel,
   type AssetManifest,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
   ensureArtServiceWorkerReady,
   type FetchPriority,
   getSwArtTelemetry,
+  HERO_GATE_MAX_WAIT_MS,
   type IndexLoadTelemetry,
   type LoadIndexOptions,
   MAX_CARDS_PER_SECOND,
@@ -48,6 +55,7 @@ export {
   type PopularityLoadTelemetry,
   type RateLimiterTelemetry,
   resolveCardArtSliceUrl,
+  resolveElementArtworkPriority,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
   type StreamProgress,
@@ -3426,6 +3434,31 @@ function installArtworkDomObserver(): void {
     });
   };
 
+  const promoteActiveHeroFramePriority = (): void => {
+    if (!document.head) return;
+    const frameEl = document.querySelector(
+      "#svg-card-container .ygo-frame-template-image",
+    );
+    const frameHref = frameEl?.getAttribute("href") || "";
+    if (!frameHref || preloadedSeries10Urls.has(frameHref)) {
+      return;
+    }
+    const existing = document.getElementById("ygo-hero-frame-preload");
+    if (existing instanceof HTMLLinkElement) {
+      if (existing.getAttribute("href") === frameHref) {
+        return;
+      }
+      existing.remove();
+    }
+    const link = document.createElement("link");
+    link.id = "ygo-hero-frame-preload";
+    link.rel = "preload";
+    link.as = "image";
+    link.setAttribute("fetchpriority", "high");
+    link.href = frameHref;
+    document.head.appendChild(link);
+  };
+
   const isHeroOrLoreElement = (el: Element): boolean =>
     !el.closest("#card-hover-preview") &&
     !el.classList.contains("ygo-hover-svg-card") &&
@@ -3433,12 +3466,138 @@ function installArtworkDomObserver(): void {
       el.classList.contains("ygo-lore-box") ||
       el.classList.contains("ygo-card-artwork-image"));
 
+  const shouldGateElementByViewport = (el: Element): boolean => {
+    const priority = el.getAttribute("data-priority");
+    return priority !== "hero" && priority !== "hover" && priority !== "browse";
+  };
+
+  const isBackgroundTileOccludedByModal = (el: Element): boolean => {
+    if (el.closest("#card-hover-preview")) {
+      return false;
+    }
+    const searchModal = document.getElementById("search-overlay-modal");
+    if (searchModal?.classList.contains("open") && !searchModal.contains(el)) {
+      return true;
+    }
+    const expandedModal = document.getElementById(
+      "expanded-section-overlay-modal",
+    );
+    if (expandedModal && !expandedModal.contains(el)) {
+      return true;
+    }
+    return false;
+  };
+
+  const observedTileElements = new WeakSet<Element>();
+  const intersectingTileElements = new WeakSet<Element>();
+  const trackedTileElements = new Set<Element>();
+
+  const tileIntersectionObserver =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            globalRateLimiter.beginBatch();
+            try {
+              for (const entry of entries) {
+                const target = entry.target;
+                if (!target.isConnected) {
+                  tileIntersectionObserver?.unobserve(target);
+                  observedTileElements.delete(target);
+                  intersectingTileElements.delete(target);
+                  trackedTileElements.delete(target);
+                  continue;
+                }
+                if (entry.isIntersecting) {
+                  intersectingTileElements.add(target);
+                  globalRateLimiter.setElementVisibility(
+                    target,
+                    !isBackgroundTileOccludedByModal(target),
+                  );
+                } else {
+                  intersectingTileElements.delete(target);
+                  globalRateLimiter.setElementVisibility(target, false);
+                }
+              }
+            } finally {
+              globalRateLimiter.endBatch();
+            }
+          },
+          { rootMargin: "320px 0px" },
+        )
+      : null;
+
+  const scheduleArtworkElementWithGating = (
+    el: Element,
+    forceReobserve = false,
+  ): void => {
+    if (!shouldGateElementByViewport(el)) {
+      globalRateLimiter.scheduleElement(el, { isVisible: true });
+      return;
+    }
+
+    const occluded = isBackgroundTileOccludedByModal(el);
+    if (!tileIntersectionObserver) {
+      globalRateLimiter.scheduleElement(el, { isVisible: !occluded });
+      return;
+    }
+
+    if (forceReobserve && observedTileElements.has(el)) {
+      tileIntersectionObserver.unobserve(el);
+      observedTileElements.delete(el);
+      intersectingTileElements.delete(el);
+    }
+    if (!observedTileElements.has(el)) {
+      observedTileElements.add(el);
+      trackedTileElements.add(el);
+      tileIntersectionObserver.observe(el);
+    }
+
+    const url = el.getAttribute("data-artwork-url") || "";
+    if (!url) {
+      globalRateLimiter.scheduleElement(el, { isVisible: false });
+      return;
+    }
+    if (globalRateLimiter.isCached(url)) {
+      // Memory cache hit is instant and uses zero network bandwidth.
+      globalRateLimiter.scheduleElement(el, { isVisible: true });
+      return;
+    }
+    const isVisibleNow = !occluded && intersectingTileElements.has(el);
+    globalRateLimiter.scheduleElement(el, { isVisible: isVisibleNow });
+  };
+
+  const resyncTrackedTilesForModalState = (): void => {
+    if (trackedTileElements.size === 0) {
+      return;
+    }
+    globalRateLimiter.beginBatch();
+    try {
+      for (const el of trackedTileElements) {
+        if (!el.isConnected) {
+          trackedTileElements.delete(el);
+          tileIntersectionObserver?.unobserve(el);
+          observedTileElements.delete(el);
+          intersectingTileElements.delete(el);
+          continue;
+        }
+        const visible =
+          (!tileIntersectionObserver || intersectingTileElements.has(el)) &&
+          !isBackgroundTileOccludedByModal(el);
+        globalRateLimiter.setElementVisibility(el, visible);
+      }
+    } finally {
+      globalRateLimiter.endBatch();
+    }
+  };
+
   const observer = new MutationObserver((mutations) => {
     const toSchedule = new Set<Element>();
+    const newlyAddedToSchedule = new Set<Element>();
     let shouldResetLoreScroll = false;
     let shouldFitHoverLore = false;
     let shouldObserveGrid = !allCoreGridContainersObserved;
     let shouldMeasureGrid = false;
+    let shouldResyncModalTiles = false;
 
     for (const m of mutations) {
       if (
@@ -3482,6 +3641,13 @@ function installArtworkDomObserver(): void {
         m.target.id === "card-hover-preview"
       ) {
         shouldFitHoverLore = true;
+      } else if (
+        m.type === "attributes" &&
+        m.attributeName === "class" &&
+        m.target instanceof Element &&
+        m.target.id === "search-overlay-modal"
+      ) {
+        shouldResyncModalTiles = true;
       } else if (m.type === "characterData") {
         const parent = m.target.parentElement;
         if (parent?.closest("#card-hover-preview")) {
@@ -3505,6 +3671,9 @@ function installArtworkDomObserver(): void {
         for (let i = 0; i < m.removedNodes.length; i += 1) {
           const removed = m.removedNodes[i];
           if (removed instanceof Element) {
+            if (removed.id === "expanded-section-overlay-modal") {
+              shouldResyncModalTiles = true;
+            }
             if (
               removed.id === "explorer-facet-panel" ||
               removed.id === "expanded-section-facet-panel" ||
@@ -3524,6 +3693,9 @@ function installArtworkDomObserver(): void {
         for (let i = 0; i < m.addedNodes.length; i += 1) {
           const node = m.addedNodes[i];
           if (node instanceof Element) {
+            if (node.id === "expanded-section-overlay-modal") {
+              shouldResyncModalTiles = true;
+            }
             if (
               node.id === "explorer-facet-panel" ||
               node.id === "view-corpus" ||
@@ -3536,10 +3708,12 @@ function installArtworkDomObserver(): void {
             }
             if (node.hasAttribute("data-artwork-url")) {
               toSchedule.add(node);
+              newlyAddedToSchedule.add(node);
             }
             const children = node.querySelectorAll("[data-artwork-url]");
             for (let j = 0; j < children.length; j += 1) {
               toSchedule.add(children[j]);
+              newlyAddedToSchedule.add(children[j]);
             }
             if (
               node.id === "card-hover-preview" ||
@@ -3566,12 +3740,15 @@ function installArtworkDomObserver(): void {
     if (shouldMeasureGrid) {
       scheduleGridResizeMeasurement();
     }
+    if (shouldResyncModalTiles) {
+      resyncTrackedTilesForModalState();
+    }
 
     if (toSchedule.size > 0) {
       globalRateLimiter.beginBatch();
       try {
         for (const el of toSchedule) {
-          globalRateLimiter.scheduleElement(el);
+          scheduleArtworkElementWithGating(el, newlyAddedToSchedule.has(el));
         }
       } finally {
         globalRateLimiter.endBatch();
@@ -3579,6 +3756,7 @@ function installArtworkDomObserver(): void {
     }
 
     if (shouldResetLoreScroll) {
+      promoteActiveHeroFramePriority();
       const heroContainer = document.getElementById("svg-card-container");
       if (heroContainer) {
         resetAndFitLoreBoxes(heroContainer);
@@ -3615,7 +3793,17 @@ function installArtworkDomObserver(): void {
       attributes: true,
       attributeFilter: [...LORE_OBSERVER_ATTRIBUTE_FILTER],
     });
-    globalRateLimiter.scanRoot(document);
+    const initialArtworkElements =
+      document.querySelectorAll("[data-artwork-url]");
+    globalRateLimiter.beginBatch();
+    try {
+      for (let i = 0; i < initialArtworkElements.length; i += 1) {
+        scheduleArtworkElementWithGating(initialArtworkElements[i], false);
+      }
+    } finally {
+      globalRateLimiter.endBatch();
+    }
+    promoteActiveHeroFramePriority();
     resetAndFitLoreBoxes(document);
     if (document.fonts?.ready) {
       void document.fonts.ready.then(invalidateAndRefitAllLoreBoxes);
@@ -3741,31 +3929,201 @@ export const S10_PRELOAD_ASSETS: readonly string[] = [
   "/s10/icon-ritual.webp",
 ];
 
-let series10PreloadStarted = false;
+export const S10_PRELOAD_BATCH_SIZE = 3;
+
+export interface NetworkConnectionHint {
+  saveData?: boolean;
+  effectiveType?: string;
+}
+
+export interface Series10PreloadTelemetry {
+  totalAssets: number;
+  loadedCount: number;
+  inProgress: boolean;
+  completed: boolean;
+  skippedForSaveData: boolean;
+  batchSize: number;
+}
+
+export function shouldSkipBackgroundAssetPreload(
+  connection?: NetworkConnectionHint | null,
+): boolean {
+  if (!connection) {
+    return false;
+  }
+  if (connection.saveData === true) {
+    return true;
+  }
+  return (
+    connection.effectiveType === "slow-2g" || connection.effectiveType === "2g"
+  );
+}
+
+let series10PreloadInProgress = false;
+let series10PreloadCompleted = false;
+let series10PreloadSkipped = false;
+let series10PreloadCursor = 0;
+const preloadedSeries10Urls = new Set<string>();
 const retainedSeries10Images: HTMLImageElement[] = [];
 
+export function getSeries10PreloadTelemetry(): Series10PreloadTelemetry {
+  return {
+    totalAssets: S10_PRELOAD_ASSETS.length,
+    loadedCount: preloadedSeries10Urls.size,
+    inProgress: series10PreloadInProgress,
+    completed: series10PreloadCompleted,
+    skippedForSaveData: series10PreloadSkipped,
+    batchSize: S10_PRELOAD_BATCH_SIZE,
+  };
+}
+
+function waitForIdleSlice(timeoutMs = 1200): Promise<void> {
+  return new Promise((resolve) => {
+    scheduleIdleTask(resolve, timeoutMs);
+  });
+}
+
+function awaitBoundedPromise(
+  promise: Promise<unknown> | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  if (!promise) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      resolve();
+    };
+    const timer = globalThis.setTimeout(finish, timeoutMs);
+    void promise.then(finish, finish);
+  });
+}
+
+function preloadSingleSeries10Image(
+  url: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      preloadedSeries10Urls.add(url);
+      resolve();
+    };
+    const timer = globalThis.setTimeout(finish, timeoutMs);
+    const img = new Image() as HTMLImageElement & { fetchPriority?: string };
+    img.decoding = "async";
+    img.fetchPriority = "low";
+    img.setAttribute("fetchpriority", "low");
+    img.addEventListener("load", finish, { once: true });
+    img.addEventListener("error", finish, { once: true });
+    img.src = url;
+    retainedSeries10Images.push(img);
+    if (img.complete) {
+      finish();
+    }
+  });
+}
+
 /**
- * Warms and decodes static `/s10/` card frame, orb, star, and icon assets into
- * the browser's image cache once the user enters any non-home app route so
- * switching between cards of different frame types paints instantaneously.
+ * Tier 4 background warming for static `/s10/` card frame, orb, star, and icon assets.
+ * Runs only on non-home app routes, respects `Save-Data` / `2g`, waits for fonts,
+ * the active Hero card, visible tiles, and Service Worker readiness, then trickles
+ * 3 low-priority images per idle slice while yielding immediately to new Hero/Hover loads.
  */
 export function preloadSeries10Assets(): void {
   if (
-    series10PreloadStarted ||
+    series10PreloadCompleted ||
+    series10PreloadInProgress ||
     typeof window === "undefined" ||
     typeof Image === "undefined"
   ) {
     return;
   }
-  series10PreloadStarted = true;
-  scheduleIdleTask(() => {
-    for (const url of S10_PRELOAD_ASSETS) {
-      const img = new Image();
-      img.decoding = "async";
-      img.src = url;
-      retainedSeries10Images.push(img);
+
+  const nav = navigator as Navigator & {
+    connection?: NetworkConnectionHint;
+  };
+  if (shouldSkipBackgroundAssetPreload(nav.connection)) {
+    series10PreloadSkipped = true;
+    return;
+  }
+
+  series10PreloadInProgress = true;
+
+  void (async () => {
+    try {
+      // Wait one idle turn after route transition so Dioxus finishes mounting
+      // the active card and registering its Hero artwork in `globalRateLimiter`.
+      await waitForIdleSlice(350);
+
+      if (document.documentElement.dataset.route === "home") {
+        return;
+      }
+
+      // Tier 0 / Tier 1 / Tier 3 gates: fonts, Hero artwork, visible tiles, and SW cache control
+      await awaitBoundedPromise(document.fonts?.ready, 2500);
+      await globalRateLimiter.waitForHeroIdle(3500);
+      await globalRateLimiter.waitForPriorityIdle(
+        ArtworkPriority.TileVisible,
+        2500,
+      );
+      await awaitBoundedPromise(ensureArtServiceWorkerReady(), 1500);
+
+      while (series10PreloadCursor < S10_PRELOAD_ASSETS.length) {
+        if (document.documentElement.dataset.route === "home") {
+          return;
+        }
+        if (globalRateLimiter.hasActiveHeroOrHover()) {
+          await globalRateLimiter.waitForPriorityIdle(
+            ArtworkPriority.Hover,
+            3000,
+          );
+        }
+        if (
+          globalRateLimiter.hasActiveWorkAtOrAbove(ArtworkPriority.TileVisible)
+        ) {
+          await globalRateLimiter.waitForPriorityIdle(
+            ArtworkPriority.TileVisible,
+            1500,
+          );
+        }
+
+        await waitForIdleSlice(1200);
+        if (document.documentElement.dataset.route === "home") {
+          return;
+        }
+
+        const batch: string[] = [];
+        while (
+          batch.length < S10_PRELOAD_BATCH_SIZE &&
+          series10PreloadCursor < S10_PRELOAD_ASSETS.length
+        ) {
+          const url = S10_PRELOAD_ASSETS[series10PreloadCursor];
+          series10PreloadCursor += 1;
+          if (!preloadedSeries10Urls.has(url)) {
+            batch.push(url);
+          }
+        }
+
+        if (batch.length > 0) {
+          await Promise.all(
+            batch.map((url) => preloadSingleSeries10Image(url)),
+          );
+        }
+      }
+
+      series10PreloadCompleted = true;
+    } finally {
+      series10PreloadInProgress = false;
     }
-  }, 600);
+  })();
 }
 
 let lastSyncedHomeRoute: boolean | null = null;
@@ -3823,6 +4181,7 @@ declare global {
       ensureArtServiceWorkerReady: typeof ensureArtServiceWorkerReady;
       getSwArtTelemetry: typeof getSwArtTelemetry;
       getRateLimiterTelemetry: typeof getRateLimiterTelemetry;
+      getSeries10PreloadTelemetry: typeof getSeries10PreloadTelemetry;
       getCachedArtworkUrl: typeof getCachedArtworkUrl;
       computeHoverPlacement: typeof computeHoverPlacement;
       registerHoverCallbacks: typeof registerHoverCallbacks;
@@ -3884,6 +4243,7 @@ export function registerYgoStorageBridge(): void {
     ensureArtServiceWorkerReady,
     getSwArtTelemetry,
     getRateLimiterTelemetry,
+    getSeries10PreloadTelemetry,
     getCachedArtworkUrl,
     computeHoverPlacement,
     registerHoverCallbacks,

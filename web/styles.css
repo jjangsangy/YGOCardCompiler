@@ -891,13 +891,12 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .md-rarity-plate {
+  --md-rarity-h: 2.12em;
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 2.12em;
-  width: auto;
-  aspect-ratio: 56 / 24;
+  display: block;
+  height: var(--md-rarity-h);
+  width: calc(var(--md-rarity-h) * 56 / 24);
+  flex: 0 0 auto;
   clip-path: polygon(19.64% 0%, 100% 0%, 100% 100%, 0% 100%);
 }
 
@@ -908,7 +907,8 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .md-rarity-glyphs {
-  position: relative;
+  position: absolute;
+  inset: 0;
   z-index: 1;
   display: block;
   width: 100%;
@@ -6841,7 +6841,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .hover-card-meta-badges .hover-md-rarity .md-rarity-plate {
-  height: 21px;
+  --md-rarity-h: 21px;
 }
 
 .hover-attr-badge,
@@ -7401,7 +7401,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 .card-hover-preview[data-compact-width="true"]
   .hover-md-rarity
   .md-rarity-plate {
-  height: 18px;
+  --md-rarity-h: 18px;
 }
 
 .card-hover-preview[data-compact-width="true"]
@@ -7907,7 +7907,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   }
 
   .card-hover-preview .hover-md-rarity .md-rarity-plate {
-    height: 18px;
+    --md-rarity-h: 18px;
   }
 
   .hover-effect-recipes {
@@ -8220,7 +8220,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .card-hover-preview[data-hover-fit="tight"] .hover-md-rarity .md-rarity-plate {
-  height: 17px;
+  --md-rarity-h: 17px;
 }
 
 .card-hover-preview[data-hover-fit="tight"] .hover-effect-recipes {
@@ -8443,7 +8443,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .card-hover-preview[data-hover-fit="ultra"] .hover-md-rarity .md-rarity-plate {
-  height: calc(16px * var(--hover-fit-scale, 1));
+  --md-rarity-h: calc(16px * var(--hover-fit-scale, 1));
 }
 
 .card-hover-preview[data-hover-fit="ultra"] .hover-effect-recipes {

@@ -3946,6 +3946,24 @@ pub(crate) mod tests {
                 "{md_plate_sel} must not set will-change on resting elements"
             );
         }
+        // WebKit/iOS Safari regression guard: .md-rarity-plate must declare definite height &
+        // width (never width: auto + aspect-ratio around an in-flow <svg>) so the inline SVG
+        // never inflates .md-rarity-badge to the 300px replaced-element fallback width.
+        assert_eq!(
+            find_rule_prop(&rules, None, ".md-rarity-plate", "height"),
+            Some("var(--md-rarity-h)"),
+            ".md-rarity-plate must size height from --md-rarity-h"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".md-rarity-plate", "width"),
+            Some("calc(var(--md-rarity-h) * 56 / 24)"),
+            ".md-rarity-plate must declare explicit calc width instead of width: auto"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".md-rarity-glyphs", "position"),
+            Some("absolute"),
+            ".md-rarity-glyphs must be absolutely positioned so the SVG cannot inflate flex width"
+        );
         for removed_sel in [
             ".hero-card-rarity-bar",
             ".mdm-tile-header",

@@ -136,6 +136,8 @@ pub fn render_md_rarity_emblem(rarity: MasterDuelRarity, surface: MdRaritySurfac
                 svg {
                     class: "md-rarity-glyphs",
                     view_box: "0 0 56 24",
+                    width: "56",
+                    height: "24",
                     role: "img",
                     "aria-hidden": "true",
                     path {
@@ -436,6 +438,16 @@ mod tests {
             "rarity badge must render a single crisp inline vector glyph SVG"
         );
         let svg_id = svgs[0];
+        assert_eq!(
+            dom.attr(svg_id, "width"),
+            Some("56"),
+            "rarity glyph SVG must declare explicit intrinsic width matching viewBox"
+        );
+        assert_eq!(
+            dom.attr(svg_id, "height"),
+            Some("24"),
+            "rarity glyph SVG must declare explicit intrinsic height matching viewBox"
+        );
         let paths = dom.find_by_tag(svg_id, "path");
         assert_eq!(
             paths.len(),

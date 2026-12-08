@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://ygocardcompiler.site">
-    <img src="web/public/images/home/effect-breakdown.webp" alt="YGOCardCompiler PSCT Effect Breakdown" width="900" />
+    <img src="web/public/images/home/dragoon/effect-breakdown.webp" alt="YGOCardCompiler PSCT Effect Breakdown" width="900" />
   </a>
 </p>
 
@@ -44,21 +44,21 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="web/public/images/home/board-playthrough-800w.webp" alt="2D Duel Board Playthrough" />
+      <img src="web/public/images/home/dragoon/board-playthrough-800w.webp" alt="2D Duel Board Playthrough" />
       <br /><sub><strong>Interactive 2D Duel Board Playthrough</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="web/public/images/home/card-matches-800w.webp" alt="Ruling-Accurate Card Matches" />
+      <img src="web/public/images/home/dragoon/card-matches-800w.webp" alt="Ruling-Accurate Card Matches" />
       <br /><sub><strong>Ruling-Accurate Card Matches</strong></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="web/public/images/home/archetype-explorer-800w.webp" alt="Archetype Explorer" />
+      <img src="web/public/images/home/dragoon/archetype-explorer-800w.webp" alt="Archetype Explorer" />
       <br /><sub><strong>Archetype Explorer (730 Archetypes)</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="web/public/images/home/card-browser-800w.webp" alt="Card Browser with Rarity & Banlist Badges" />
+      <img src="web/public/images/home/dragoon/card-browser-800w.webp" alt="Card Browser with Rarity & Banlist Badges" />
       <br /><sub><strong>Card Browser &amp; Master Duel Metadata</strong></sub>
     </td>
   </tr>

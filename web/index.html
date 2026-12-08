@@ -23,7 +23,7 @@
   />
   <meta
     property="og:image"
-    content="https://ygocardcompiler.site/images/home/effect-breakdown.webp"
+    content="https://ygocardcompiler.site/images/home/dragoon/effect-breakdown.webp"
   />
   <meta property="og:image:width" content="1600" />
   <meta property="og:image:height" content="900" />
@@ -42,7 +42,7 @@
   />
   <meta
     name="twitter:image"
-    content="https://ygocardcompiler.site/images/home/effect-breakdown.webp"
+    content="https://ygocardcompiler.site/images/home/dragoon/effect-breakdown.webp"
   />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
@@ -55,14 +55,82 @@
       const p = location.pathname.replace(/\/+$/, "") || "/";
       const isHome = p === "/" || p === "/index.html";
       document.documentElement.dataset.boot = isHome ? "home" : "app";
+      const themes = [
+        ["dragoon", "/images/home/dragoon"],
+        ["sky-striker-raye", "/images/home/sky-striker-raye"],
+        ["blue-eyes-spirit", "/images/home/blue-eyes-spirit"],
+        ["tearlaments-kitkallos", "/images/home/tearlaments-kitkallos"],
+        ["endymion", "/images/home/endymion"],
+        ["dark-magical-curtain", "/images/home/dark-magical-curtain"],
+        ["elemental-hero-stratos", "/images/home/elemental-hero-stratos"],
+        ["madolche-queen-tiaramisu", "/images/home/madolche-queen-tiaramisu"],
+        ["evil-twin-trouble-sunny", "/images/home/evil-twin-trouble-sunny"],
+        ["labrynth-labyrinth", "/images/home/labrynth-labyrinth"],
+        ["ohime-mikanko", "/images/home/ohime-mikanko"],
+        ["dragon-master-magia", "/images/home/dragon-master-magia"],
+        ["mirrorjade", "/images/home/mirrorjade"],
+      ];
       if (isHome) {
+        const storageKey = "ygo:home-theme";
+        let chosen = null;
+        try {
+          const requested = new URLSearchParams(location.search)
+            .get("theme")
+            ?.trim()
+            .toLowerCase();
+          if (requested) {
+            chosen = themes.find(([slug]) => slug === requested) ?? null;
+          }
+        } catch {}
+        if (!chosen) {
+          let prev = "";
+          try {
+            prev = sessionStorage.getItem(storageKey) || "";
+          } catch {}
+          const pool =
+            themes.length > 1 && prev
+              ? themes.filter(([slug]) => slug !== prev)
+              : themes;
+          chosen = pool[Math.floor(Math.random() * pool.length)] || themes[0];
+        }
+        const [slug, base] = chosen;
+        document.documentElement.dataset.homeTheme = slug;
+        try {
+          sessionStorage.setItem(storageKey, slug);
+        } catch {}
+        const applyPicture = (picture) => {
+          const stem = picture?.getAttribute("data-home-stem");
+          if (!stem || slug === "dragoon") return;
+          const isWide = stem === "effect-breakdown";
+          const avifSrcset = isWide
+            ? `${base}/${stem}-800w.avif 800w, ${base}/${stem}.avif 1600w, ${base}/${stem}-3200w.avif 3200w`
+            : `${base}/${stem}-800w.avif 800w, ${base}/${stem}.avif 1600w`;
+          const webpSrcset = isWide
+            ? `${base}/${stem}-800w.webp 800w, ${base}/${stem}.webp 1600w, ${base}/${stem}-3200w.webp 3200w`
+            : `${base}/${stem}-800w.webp 800w, ${base}/${stem}.webp 1600w`;
+          const src = picture.querySelector('source[type="image/avif"]');
+          const img = picture.querySelector("img");
+          if (src) src.setAttribute("srcset", avifSrcset);
+          if (img) {
+            img.setAttribute("src", `${base}/${stem}.webp`);
+            img.setAttribute("srcset", webpSrcset);
+          }
+        };
+        window.__YGO_APPLY_HOME_THEME_SLOT__ = (stem) => {
+          applyPicture(document.querySelector(`picture[data-home-stem="${stem}"]`));
+        };
+        window.__YGO_APPLY_HOME_THEME_ALL__ = () => {
+          for (const pic of document.querySelectorAll("picture[data-home-stem]")) {
+            applyPicture(pic);
+          }
+        };
         const preload = document.createElement("link");
         preload.rel = "preload";
         preload.as = "image";
         preload.type = "image/avif";
         preload.setAttribute(
           "imagesrcset",
-          "/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w, /images/home/effect-breakdown-3200w.avif 3200w",
+          `${base}/effect-breakdown-800w.avif 800w, ${base}/effect-breakdown.avif 1600w, ${base}/effect-breakdown-3200w.avif 3200w`,
         );
         preload.setAttribute(
           "imagesizes",
@@ -559,16 +627,16 @@
               <div class="home-shot-stage" data-glow="indigo">
                 <div class="home-shot-glow home-hero-shot-glow" aria-hidden="true"></div>
                 <div class="home-shot-fade">
-                  <picture>
+                  <picture data-home-stem="effect-breakdown">
                     <source
                       type="image/avif"
-                      srcset="/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w, /images/home/effect-breakdown-3200w.avif 3200w"
+                      srcset="/images/home/dragoon/effect-breakdown-800w.avif 800w, /images/home/dragoon/effect-breakdown.avif 1600w, /images/home/dragoon/effect-breakdown-3200w.avif 3200w"
                       sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
                     />
                     <img
                       id="home-hero-img"
-                      src="/images/home/effect-breakdown.webp"
-                      srcset="/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w, /images/home/effect-breakdown-3200w.webp 3200w"
+                      src="/images/home/dragoon/effect-breakdown.webp"
+                      srcset="/images/home/dragoon/effect-breakdown-800w.webp 800w, /images/home/dragoon/effect-breakdown.webp 1600w, /images/home/dragoon/effect-breakdown-3200w.webp 3200w"
                       sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
                       alt="YGO Card Compiler showing Red-Eyes Dark Dragoon with rarity badges, numbered effects, and color-coded conditions, costs, and outcomes"
                       width="1600"
@@ -580,6 +648,7 @@
                   <script>
                     (() => {
                       if (document.documentElement.dataset.boot === "home") {
+                        window.__YGO_APPLY_HOME_THEME_SLOT__?.("effect-breakdown");
                         const heroImg = document.getElementById("home-hero-img");
                         if (heroImg) {
                           heroImg.removeAttribute("loading");
@@ -614,15 +683,15 @@
             <div class="home-shot-stage" data-glow="violet">
               <div class="home-shot-glow" aria-hidden="true"></div>
               <div class="home-shot-fade">
-                <picture>
+                <picture data-home-stem="card-matches">
                   <source
                     type="image/avif"
-                    srcset="/images/home/card-matches-800w.avif 800w, /images/home/card-matches.avif 1600w"
+                    srcset="/images/home/dragoon/card-matches-800w.avif 800w, /images/home/dragoon/card-matches.avif 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                   />
                   <img
-                    src="/images/home/card-matches.webp"
-                    srcset="/images/home/card-matches-800w.webp 800w, /images/home/card-matches.webp 1600w"
+                    src="/images/home/dragoon/card-matches.webp"
+                    srcset="/images/home/dragoon/card-matches-800w.webp 800w, /images/home/dragoon/card-matches.webp 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                     alt="Clickable card matches listing Dark Magician, Red-Eyes Black Dragon, and 755 Dragon Effect Monsters in a five-column grid"
                     width="1600"
@@ -656,15 +725,15 @@
             <div class="home-shot-stage" data-glow="sky">
               <div class="home-shot-glow" aria-hidden="true"></div>
               <div class="home-shot-fade">
-                <picture>
+                <picture data-home-stem="board-playthrough">
                   <source
                     type="image/avif"
-                    srcset="/images/home/board-playthrough-800w.avif 800w, /images/home/board-playthrough.avif 1600w"
+                    srcset="/images/home/dragoon/board-playthrough-800w.avif 800w, /images/home/dragoon/board-playthrough.avif 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                   />
                   <img
-                    src="/images/home/board-playthrough.webp"
-                    srcset="/images/home/board-playthrough-800w.webp 800w, /images/home/board-playthrough.webp 1600w"
+                    src="/images/home/dragoon/board-playthrough.webp"
+                    srcset="/images/home/dragoon/board-playthrough-800w.webp 800w, /images/home/dragoon/board-playthrough.webp 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                     alt="Animated two-player playmat smoothly looping Red-Eyes Dark Dragoon's Effect #4 resolution step (negate activation, destroy from Chain Link to Opponent GY, and gain 1000 ATK) with live Opponent and Player LP gauges, phase tracker, and effect breakdown"
                     width="1600"
@@ -698,15 +767,15 @@
             <div class="home-shot-stage" data-glow="emerald">
               <div class="home-shot-glow" aria-hidden="true"></div>
               <div class="home-shot-fade">
-                <picture>
+                <picture data-home-stem="archetype-explorer">
                   <source
                     type="image/avif"
-                    srcset="/images/home/archetype-explorer-800w.avif 800w, /images/home/archetype-explorer.avif 1600w"
+                    srcset="/images/home/dragoon/archetype-explorer-800w.avif 800w, /images/home/dragoon/archetype-explorer.avif 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                   />
                   <img
-                    src="/images/home/archetype-explorer.webp"
-                    srcset="/images/home/archetype-explorer-800w.webp 800w, /images/home/archetype-explorer.webp 1600w"
+                    src="/images/home/dragoon/archetype-explorer.webp"
+                    srcset="/images/home/dragoon/archetype-explorer-800w.webp 800w, /images/home/dragoon/archetype-explorer.webp 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                     alt="Archetype explorer displaying Red-Eyes, Prophecy, and Dark Magician card families with a five-column Red-Eyes card grid"
                     width="1600"
@@ -740,15 +809,15 @@
             <div class="home-shot-stage" data-glow="indigo">
               <div class="home-shot-glow" aria-hidden="true"></div>
               <div class="home-shot-fade">
-                <picture>
+                <picture data-home-stem="card-browser">
                   <source
                     type="image/avif"
-                    srcset="/images/home/card-browser-800w.avif 800w, /images/home/card-browser.avif 1600w"
+                    srcset="/images/home/dragoon/card-browser-800w.avif 800w, /images/home/dragoon/card-browser.avif 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                   />
                   <img
-                    src="/images/home/card-browser.webp"
-                    srcset="/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w"
+                    src="/images/home/dragoon/card-browser.webp"
+                    srcset="/images/home/dragoon/card-browser-800w.webp 800w, /images/home/dragoon/card-browser.webp 1600w"
                     sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
                     alt="Full-bleed Card Browser searching red-eyes with open category and archetype filters, a multi-column card grid, and a hover summary breakdown for Red-Eyes Slash Dragon"
                     width="1600"
@@ -763,6 +832,13 @@
         </div>
       </div>
     </section>
+    <script>
+      (() => {
+        if (document.documentElement.dataset.boot === "home") {
+          window.__YGO_APPLY_HOME_THEME_ALL__?.();
+        }
+      })();
+    </script>
 
     <section class="home-chapter" aria-labelledby="home-ch-05">
       <div class="home-chapter-rail">

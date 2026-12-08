@@ -1,4 +1,11 @@
 import {
+  applyHomeThemeToDocument,
+  findHomeThemeBySlug,
+  HOME_THEME_STORAGE_KEY,
+  HOME_THEMES,
+  pickRandomHomeTheme,
+} from "./home-themes";
+import {
   buildBrowseSearchUrl,
   extractInternalSpaHref,
   fallbackPictureAvifToWebp,
@@ -50,6 +57,8 @@ export interface BootController {
 declare global {
   interface Window {
     __YGO_BOOT__?: BootController;
+    __YGO_APPLY_HOME_THEME_SLOT__?: (stem: string) => void;
+    __YGO_APPLY_HOME_THEME_ALL__?: () => void;
   }
 }
 
@@ -140,6 +149,29 @@ function getLoaderElements() {
   };
 }
 
+function ensureHomeThemeApplied(): void {
+  const existingSlug = document.documentElement.dataset.homeTheme;
+  const existingTheme = findHomeThemeBySlug(existingSlug);
+  if (existingTheme) {
+    // Sync rich per-card alt texts (and ensure attributes match if DOM was hydrated late).
+    applyHomeThemeToDocument(document, existingTheme);
+    return;
+  }
+  let previousSlug: string | null = null;
+  try {
+    previousSlug = window.sessionStorage.getItem(HOME_THEME_STORAGE_KEY);
+  } catch {
+    previousSlug = null;
+  }
+  const chosen = pickRandomHomeTheme(HOME_THEMES, previousSlug);
+  try {
+    window.sessionStorage.setItem(HOME_THEME_STORAGE_KEY, chosen.slug);
+  } catch {
+    // Ignore private-mode storage failures.
+  }
+  applyHomeThemeToDocument(document, chosen);
+}
+
 function setStaticHomeElementsVisible(visible: boolean): void {
   const bootTopbar = document.getElementById("boot-topbar");
   const homeLanding = document.getElementById("home-landing");
@@ -150,6 +182,7 @@ function setStaticHomeElementsVisible(visible: boolean): void {
     homeLanding.hidden = !visible;
   }
   if (visible) {
+    ensureHomeThemeApplied();
     const heroImg = document.getElementById("home-hero-img");
     if (heroImg) {
       heroImg.removeAttribute("loading");
@@ -979,6 +1012,9 @@ function bootstrapApp(): void {
   try {
     wireLoaderRetryHandler();
     wireBootTopbarAndHomeLinks();
+    if (document.documentElement.dataset.homeTheme) {
+      ensureHomeThemeApplied();
+    }
     initHomePictureFallbacks();
     initHomeScrollReveals();
     initHomeScrollParallax();

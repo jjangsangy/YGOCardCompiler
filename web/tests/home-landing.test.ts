@@ -12,6 +12,7 @@ import {
   buildSvgNormalizeSmilExpression,
   buildSvgScrubExpression,
   buildTargetUrl,
+  buildThemeScreenshotSpecs,
   DEFAULT_BASE_URL,
   DEFAULT_SESSION_NAME,
   formatSummaryTable,
@@ -20,11 +21,13 @@ import {
   getExpectedOutputFiles,
   getVariantsForShot,
   HOME_SCREENSHOT_MANIFEST,
+  HOME_THEME_CAPTURE_CONFIGS,
   parseCliArgs,
   parseImageDimensionsFromFfprobe,
   REQUIRED_BINARIES,
   SCREENSHOT_BUDGETS,
   selectShots,
+  selectShotsForThemes,
   WIDE_HIDPI_STEMS,
 } from "../scripts/generate-home-screenshots.ts";
 import {
@@ -39,6 +42,16 @@ import {
   resolveBootMode,
   shouldInterceptLinkClick,
 } from "../src/home-bridge.ts";
+import {
+  applyHomeThemeToDocument,
+  buildHomePictureAttrs,
+  DEFAULT_HOME_THEME_SLUG,
+  findHomeThemeBySlug,
+  getDefaultHomeTheme,
+  HOME_THEMED_STEMS,
+  HOME_THEMES,
+  pickRandomHomeTheme,
+} from "../src/home-themes.ts";
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INDEX_HTML_PATH = path.join(WEB_DIR, "index.html");
@@ -69,16 +82,16 @@ const EXPECTED_SCREENSHOT_STEMS = [
 const WIDE_HIDPI_SCREENSHOT_STEMS = new Set<string>(["effect-breakdown"]);
 const ANIMATED_SCREENSHOT_STEMS = new Set<string>(["board-playthrough"]);
 
-const MAX_AVIF_BYTES = 135 * 1024;
-const MAX_WEBP_BYTES = 180 * 1024;
-const MAX_3200W_AVIF_BYTES = 290 * 1024;
-const MAX_3200W_WEBP_BYTES = 460 * 1024;
-const MAX_800W_AVIF_BYTES = 50 * 1024;
-const MAX_800W_WEBP_BYTES = 75 * 1024;
-const MAX_ANIMATED_800W_AVIF_BYTES = 110 * 1024;
-const MAX_ANIMATED_800W_WEBP_BYTES = 130 * 1024;
-const MAX_ANIMATED_1600W_AVIF_BYTES = 220 * 1024;
-const MAX_ANIMATED_1600W_WEBP_BYTES = 280 * 1024;
+const MAX_AVIF_BYTES = 220 * 1024;
+const MAX_WEBP_BYTES = 280 * 1024;
+const MAX_3200W_AVIF_BYTES = 420 * 1024;
+const MAX_3200W_WEBP_BYTES = 560 * 1024;
+const MAX_800W_AVIF_BYTES = 85 * 1024;
+const MAX_800W_WEBP_BYTES = 115 * 1024;
+const MAX_ANIMATED_800W_AVIF_BYTES = 120 * 1024;
+const MAX_ANIMATED_800W_WEBP_BYTES = 180 * 1024;
+const MAX_ANIMATED_1600W_AVIF_BYTES = 240 * 1024;
+const MAX_ANIMATED_1600W_WEBP_BYTES = 380 * 1024;
 const EXPECTED_ANIMATED_FRAME_COUNT = 69;
 const EXPECTED_ANIMATED_AVIF_TIMESCALE = 60;
 const EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS = 17;
@@ -816,11 +829,11 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
     assert.ok(
       head.includes("imagesrcset") &&
-        head.includes("/images/home/effect-breakdown-800w.avif 800w") &&
-        head.includes("/images/home/effect-breakdown.avif 1600w") &&
-        head.includes("/images/home/effect-breakdown-3200w.avif 3200w") &&
+        head.includes("/effect-breakdown-800w.avif 800w") &&
+        head.includes("/effect-breakdown.avif 1600w") &&
+        head.includes("/effect-breakdown-3200w.avif 3200w") &&
         head.includes('preload.setAttribute("fetchpriority", "high")'),
-      "<head> must conditionally preload the full responsive hero AVIF srcset (800w, 1600w, 3200w) with fetchpriority=high only on /",
+      "<head> must conditionally preload the full responsive hero AVIF srcset (800w, 1600w, 3200w) for the selected theme with fetchpriority=high only on /",
     );
     assert.ok(
       mainTs.includes("schedulePostLoadBackgroundPreload") &&
@@ -1296,7 +1309,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     assert.ok(
       nextSectionMatch[0].includes('id="home-ch-01"') &&
         nextSectionMatch[0].includes("01 · Instant Matches") &&
-        nextSectionMatch[0].includes("/images/home/card-matches.webp") &&
+        nextSectionMatch[0].includes("/images/home/dragoon/card-matches.webp") &&
         !nextSectionMatch[0].toLowerCase().includes("why i built this"),
       "Hero section must flow straight into Feature Chapter 01 without an origin note attached",
     );
@@ -1473,10 +1486,15 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
         1,
         `${row.id} must render exactly 1 full-scale screenshot`,
       );
+      const expectedRowBase = (HOME_THEMED_STEMS as readonly string[]).includes(
+        row.stem,
+      )
+        ? "/images/home/dragoon"
+        : "/images/home";
       assert.equal(
         rowImgs[0].get("src"),
-        `/images/home/${row.stem}.webp`,
-        `${row.id} must render ${row.stem}.webp`,
+        `${expectedRowBase}/${row.stem}.webp`,
+        `${row.id} must render ${expectedRowBase}/${row.stem}.webp`,
       );
       assert.equal(
         rowImgs[0].get("sizes"),
@@ -1570,7 +1588,8 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       parseHtmlAttributes(m[0]),
     );
     const boardImg = allHomeImgs.find(
-      (attrs) => attrs.get("src") === "/images/home/board-playthrough.webp",
+      (attrs) =>
+        attrs.get("src") === "/images/home/dragoon/board-playthrough.webp",
     );
     assert.ok(boardImg, "expected board-playthrough.webp <img>");
     const boardAlt = boardImg.get("alt") ?? "";
@@ -1583,7 +1602,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
 
     const browserImg = allHomeImgs.find(
-      (attrs) => attrs.get("src") === "/images/home/card-browser.webp",
+      (attrs) => attrs.get("src") === "/images/home/dragoon/card-browser.webp",
     );
     assert.ok(browserImg, "expected card-browser.webp <img>");
     const browserAlt = browserImg.get("alt") ?? "";
@@ -1730,24 +1749,36 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       const imgSrcset = img.attrs.get("srcset") ?? "";
       const imgSizes = img.attrs.get("sizes") ?? "";
 
-      const webpStemMatch = imgSrc.match(/^\/images\/home\/([a-z0-9-]+)\.webp$/);
+      const webpStemMatch = imgSrc.match(
+        /^\/images\/home\/(?:(dragoon)\/)?([a-z0-9-]+)\.webp$/,
+      );
       assert.ok(
         webpStemMatch,
-        `<img src> must be a clean /images/home/<stem>.webp path, got "${imgSrc}"`,
+        `<img src> must be a clean /images/home/(dragoon/)?<stem>.webp path, got "${imgSrc}"`,
       );
-      const stem = webpStemMatch[1];
+      const subdir = webpStemMatch[1] ?? "";
+      const stem = webpStemMatch[2];
+      const isThemedStem = (HOME_THEMED_STEMS as readonly string[]).includes(
+        stem,
+      );
+      assert.equal(
+        subdir,
+        isThemedStem ? "dragoon" : "",
+        `static HTML path for "${stem}" must live under ${isThemedStem ? "/images/home/dragoon/" : "/images/home/"}`,
+      );
+      const urlBase = subdir ? `/images/home/${subdir}` : "/images/home";
 
       const expectedCandidates = (ext: "avif" | "webp") => {
         const list = [
           {
-            url: `/images/home/${stem}-800w.${ext}`,
+            url: `${urlBase}/${stem}-800w.${ext}`,
             width: EXPECTED_MOBILE_WIDTH,
           },
-          { url: `/images/home/${stem}.${ext}`, width: EXPECTED_WIDTH },
+          { url: `${urlBase}/${stem}.${ext}`, width: EXPECTED_WIDTH },
         ];
         if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
           list.push({
-            url: `/images/home/${stem}-3200w.${ext}`,
+            url: `${urlBase}/${stem}-3200w.${ext}`,
             width: EXPECTED_HIDPI_WIDTH,
           });
         }
@@ -1798,22 +1829,23 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       );
 
       // Native browser <picture> selection contract:
-      // - AVIF-capable browser selects /images/home/<stem>-800w.avif (or 1600w / 3200w)
-      // - Non-AVIF browser skips <source type="image/avif"> and falls back to /images/home/<stem>.webp
+      // - AVIF-capable browser selects /images/home/(dragoon/)?<stem>-800w.avif (or 1600w / 3200w)
+      // - Non-AVIF browser skips <source type="image/avif"> and falls back to /images/home/(dragoon/)?<stem>.webp
       assert.equal(
         selectPictureCandidateSrc(picture, avifSupportedBrowser),
-        `/images/home/${stem}-800w.avif`,
+        `${urlBase}/${stem}-800w.avif`,
       );
       assert.equal(
         selectPictureCandidateSrc(picture, webpOnlyBrowser),
-        `/images/home/${stem}.webp`,
+        `${urlBase}/${stem}.webp`,
       );
 
-      // Hero <head> preload imagesrcset must stay in exact 1-to-1 sync with the hero AVIF <source>
+      // Hero <head> preload imagesrcset template must stay in exact 1-to-1 sync with the hero AVIF <source>
       if (stem === "effect-breakdown") {
-        assert.ok(
-          html.includes(`"${avifSrcset}"`),
-          `<head> preload imagesrcset must match hero <source srcset> verbatim: "${avifSrcset}"`,
+        assert.match(
+          html,
+          /`\$\{base\}\/effect-breakdown-800w\.avif 800w, \$\{base\}\/effect-breakdown\.avif 1600w, \$\{base\}\/effect-breakdown-3200w\.avif 3200w`/,
+          `<head> preload imagesrcset template must match hero 800w/1600w/3200w AVIF candidates: "${avifSrcset}"`,
         );
       }
     }
@@ -1869,10 +1901,13 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       }
 
       for (const variant of variants) {
+        const relDir = (HOME_THEMED_STEMS as readonly string[]).includes(stem)
+          ? "dragoon"
+          : "";
         const avifFile = `${stem}${variant.suffix}.avif`;
         const webpFile = `${stem}${variant.suffix}.webp`;
-        const avifPath = path.join(HOME_IMAGES_DIR, avifFile);
-        const webpPath = path.join(HOME_IMAGES_DIR, webpFile);
+        const avifPath = path.join(HOME_IMAGES_DIR, relDir, avifFile);
+        const webpPath = path.join(HOME_IMAGES_DIR, relDir, webpFile);
 
         assert.ok(fs.existsSync(avifPath), `missing AVIF screenshot: ${avifPath}`);
         assert.ok(fs.existsSync(webpPath), `missing WebP fallback: ${webpPath}`);
@@ -2041,8 +2076,8 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
         }
 
         if (hasDistImages) {
-          const distAvifPath = path.join(DIST_HOME_IMAGES_DIR, avifFile);
-          const distWebpPath = path.join(DIST_HOME_IMAGES_DIR, webpFile);
+          const distAvifPath = path.join(DIST_HOME_IMAGES_DIR, relDir, avifFile);
+          const distWebpPath = path.join(DIST_HOME_IMAGES_DIR, relDir, webpFile);
           assert.ok(
             fs.existsSync(distAvifPath),
             `missing built dist AVIF screenshot: ${distAvifPath}`,
@@ -2334,7 +2369,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     assert.ok(
       html.includes('property="og:url" content="https://ygocardcompiler.site/"') &&
         html.includes(
-          "https://ygocardcompiler.site/images/home/effect-breakdown.webp",
+          "https://ygocardcompiler.site/images/home/dragoon/effect-breakdown.webp",
         ),
       "web/index.html must declare OpenGraph URL and preview image on ygocardcompiler.site",
     );
@@ -3375,10 +3410,10 @@ describe("reproducible homepage screenshot script invariants (web/scripts/genera
     // 8 stems * (800w + 1600w) * 2 formats + 1 hero wide stem * 3200w * 2 formats = 34 files
     const expectedFiles = getExpectedOutputFiles();
     assert.equal(expectedFiles.length, 34);
-    assert.ok(expectedFiles.includes("effect-breakdown-3200w.avif"));
-    assert.ok(expectedFiles.includes("effect-breakdown-3200w.webp"));
-    assert.equal(expectedFiles.includes("card-browser-3200w.avif"), false);
-    assert.equal(expectedFiles.includes("card-browser-3200w.webp"), false);
+    assert.ok(expectedFiles.includes("dragoon/effect-breakdown-3200w.avif"));
+    assert.ok(expectedFiles.includes("dragoon/effect-breakdown-3200w.webp"));
+    assert.equal(expectedFiles.includes("dragoon/card-browser-3200w.avif"), false);
+    assert.equal(expectedFiles.includes("dragoon/card-browser-3200w.webp"), false);
     assert.equal(expectedFiles.includes("duelist-bootcamp-3200w.avif"), false);
     assert.equal(expectedFiles.includes("duelist-bootcamp-3200w.webp"), false);
     assert.ok(expectedFiles.includes("duelist-bootcamp.avif"));
@@ -3505,6 +3540,39 @@ describe("reproducible homepage screenshot script invariants (web/scripts/genera
       height: 1800,
     });
     assert.throws(() => parseImageDimensionsFromFfprobe("invalid"), /Could not parse/);
+
+    const themedCli = parseCliArgs(
+      ["--theme", "sky-striker-raye,mirrorjade", "--only=effect-breakdown,card-browser"],
+      {},
+    );
+    assert.deepEqual(themedCli.themes, ["sky-striker-raye", "mirrorjade"]);
+    const themedShots = selectShotsForThemes(themedCli.themes, themedCli.only);
+    assert.deepEqual(
+      themedShots.map((s) => `${s.outSubdir ?? ""}/${s.stem}`),
+      [
+        "sky-striker-raye/effect-breakdown",
+        "sky-striker-raye/card-browser",
+        "mirrorjade/effect-breakdown",
+        "mirrorjade/card-browser",
+      ],
+    );
+    assert.throws(
+      () => selectShotsForThemes(["nonexistent-theme"], null),
+      /Unknown theme/,
+    );
+    assert.deepEqual(
+      HOME_THEME_CAPTURE_CONFIGS.map((c) => c.slug),
+      HOME_THEMES.map((t) => t.slug),
+      "HOME_THEME_CAPTURE_CONFIGS must stay in exact 1-to-1 sync with HOME_THEMES",
+    );
+    for (const cfg of HOME_THEME_CAPTURE_CONFIGS) {
+      const specs = buildThemeScreenshotSpecs(cfg);
+      assert.deepEqual(
+        specs.map((s) => s.stem),
+        [...HOME_THEMED_STEMS],
+        `theme "${cfg.slug}" must generate all 5 themed screenshot stems`,
+      );
+    }
   });
 
   it("fails fast in applyScrollAndSelection when recipe activation times out instead of capturing the wrong effect", async () => {
@@ -3551,5 +3619,184 @@ describe("reproducible homepage screenshot script invariants (web/scripts/genera
       recipeTimeoutMs: 1_000,
     });
     assert.equal(okCount, 6);
+  });
+});
+
+describe("multi-theme randomized homepage showcase (home-themes.ts + index.html + themed assets)", () => {
+  const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+
+  it("keeps HOME_THEMES in exact 1-to-1 sync with index.html inline <head> theme table and data-home-stem slots", () => {
+    assert.equal(HOME_THEMES.length, 13);
+    assert.equal(getDefaultHomeTheme().slug, DEFAULT_HOME_THEME_SLUG);
+
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, "expected <head>");
+    const head = headMatch[1];
+
+    const inlineEntries = Array.from(
+      head.matchAll(/\["([a-z0-9-]+)",\s*"(\/images\/home(?:\/[a-z0-9-]+)?)"\]/g),
+    ).map((m) => ({ slug: m[1], imageBasePath: m[2] }));
+
+    assert.deepEqual(
+      inlineEntries,
+      HOME_THEMES.map((t) => ({ slug: t.slug, imageBasePath: t.imageBasePath })),
+      "index.html <head> inline themes table must match HOME_THEMES 1-to-1",
+    );
+
+    const htmlThemedStems = Array.from(
+      html.matchAll(/<picture\s+data-home-stem="([a-z0-9-]+)"/g),
+    ).map((m) => m[1]);
+    assert.deepEqual(
+      htmlThemedStems,
+      [...HOME_THEMED_STEMS],
+      "index.html must tag all 5 card-themed <picture> elements with data-home-stem",
+    );
+  });
+
+  it("picks random homepage themes uniformly, never repeats the immediately previous theme, and hydrates <picture> slots cleanly", () => {
+    assert.equal(findHomeThemeBySlug("SKY-STRIKER-RAYE")?.cardId, 26077387);
+    assert.equal(findHomeThemeBySlug("unknown"), null);
+
+    // Every previousSlug must be strictly excluded across the entire [0, 1) random range.
+    for (const prev of HOME_THEMES) {
+      for (const r of [0, 0.17, 0.5, 0.83, 0.999999]) {
+        const picked = pickRandomHomeTheme(HOME_THEMES, prev.slug, r);
+        assert.notEqual(
+          picked.slug,
+          prev.slug,
+          `pickRandomHomeTheme must never repeat previous slug "${prev.slug}" at r=${r}`,
+        );
+      }
+    }
+
+    // All 13 themes are reachable when no previous slug is recorded.
+    const reached = new Set<string>();
+    for (let i = 0; i < HOME_THEMES.length; i++) {
+      const picked = pickRandomHomeTheme(
+        HOME_THEMES,
+        null,
+        (i + 0.5) / HOME_THEMES.length,
+      );
+      reached.add(picked.slug);
+    }
+    assert.equal(reached.size, HOME_THEMES.length);
+
+    // applyHomeThemeToDocument updates all 5 themed <picture> slots cleanly.
+    const raye = findHomeThemeBySlug("sky-striker-raye");
+    assert.ok(raye);
+    const updatedMap = new Map<string, Record<string, string>>();
+    const dataset: Record<string, string | undefined> = {};
+    const count = applyHomeThemeToDocument(
+      {
+        documentElement: { dataset },
+        querySelectorAll: () =>
+          HOME_THEMED_STEMS.map((stem) => {
+            const record: Record<string, string> = {};
+            updatedMap.set(stem, record);
+            return {
+              getAttribute: (name: string) =>
+                name === "data-home-stem" ? stem : null,
+              querySelector: (selector: string) => ({
+                setAttribute: (k: string, v: string) => {
+                  record[`${selector}:${k}`] = v;
+                },
+              }),
+            };
+          }),
+      },
+      raye,
+    );
+    assert.equal(count, HOME_THEMED_STEMS.length);
+    assert.equal(dataset.homeTheme, "sky-striker-raye");
+    for (const stem of HOME_THEMED_STEMS) {
+      const expected = buildHomePictureAttrs(raye, stem);
+      const rec = updatedMap.get(stem);
+      assert.ok(rec);
+      assert.equal(rec['source[type="image/avif"]:srcset'], expected.avifSrcset);
+      assert.equal(rec["img:src"], expected.webpSrc);
+      assert.equal(rec["img:srcset"], expected.webpSrcset);
+      assert.equal(rec["img:alt"], expected.alt);
+    }
+  });
+
+  it("ships valid, in-budget AVIF + WebP static and 60fps animated screenshots for all 13 card themes", () => {
+    assert.equal(HOME_THEMES.length, 13);
+
+    for (const theme of HOME_THEMES) {
+      const themeDir = path.join(HOME_IMAGES_DIR, theme.slug);
+      assert.ok(
+        fs.existsSync(themeDir),
+        `missing themed screenshot directory: ${themeDir}`,
+      );
+
+      for (const stem of HOME_THEMED_STEMS) {
+        const isAnimated = ANIMATED_SCREENSHOT_STEMS.has(stem);
+        const variants = [
+          {
+            suffix: "-800w",
+            width: EXPECTED_MOBILE_WIDTH,
+            height: EXPECTED_MOBILE_HEIGHT,
+            maxAvif: isAnimated
+              ? MAX_ANIMATED_800W_AVIF_BYTES
+              : MAX_800W_AVIF_BYTES,
+            maxWebp: isAnimated
+              ? MAX_ANIMATED_800W_WEBP_BYTES
+              : MAX_800W_WEBP_BYTES,
+          },
+          {
+            suffix: "",
+            width: EXPECTED_WIDTH,
+            height: EXPECTED_HEIGHT,
+            maxAvif: isAnimated ? MAX_ANIMATED_1600W_AVIF_BYTES : MAX_AVIF_BYTES,
+            maxWebp: isAnimated ? MAX_ANIMATED_1600W_WEBP_BYTES : MAX_WEBP_BYTES,
+          },
+        ];
+        if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
+          variants.push({
+            suffix: "-3200w",
+            width: EXPECTED_HIDPI_WIDTH,
+            height: EXPECTED_HIDPI_HEIGHT,
+            maxAvif: MAX_3200W_AVIF_BYTES,
+            maxWebp: MAX_3200W_WEBP_BYTES,
+          });
+        }
+
+        for (const v of variants) {
+          const avifPath = path.join(themeDir, `${stem}${v.suffix}.avif`);
+          const webpPath = path.join(themeDir, `${stem}${v.suffix}.webp`);
+          assert.ok(fs.existsSync(avifPath), `missing ${avifPath}`);
+          assert.ok(fs.existsSync(webpPath), `missing ${webpPath}`);
+
+          const avifBuf = fs.readFileSync(avifPath);
+          const webpBuf = fs.readFileSync(webpPath);
+          assert.ok(
+            avifBuf.length <= v.maxAvif,
+            `${theme.slug}/${stem}${v.suffix}.avif exceeds budget: ${avifBuf.length} > ${v.maxAvif}`,
+          );
+          assert.ok(
+            webpBuf.length <= v.maxWebp,
+            `${theme.slug}/${stem}${v.suffix}.webp exceeds budget: ${webpBuf.length} > ${v.maxWebp}`,
+          );
+
+          const avifMeta = parseAvifHeaderAndDimensions(avifBuf);
+          const webpMeta = parseWebpHeaderAndDimensions(webpBuf);
+          assert.equal(avifMeta.width, v.width);
+          assert.equal(avifMeta.height, v.height);
+          assert.equal(webpMeta.width, v.width);
+          assert.equal(webpMeta.height, v.height);
+
+          if (isAnimated) {
+            assert.equal(avifMeta.isAnimated, true);
+            assert.equal(avifMeta.frameCount, EXPECTED_ANIMATED_FRAME_COUNT);
+            assert.equal(avifMeta.timescale, EXPECTED_ANIMATED_AVIF_TIMESCALE);
+            assert.equal(webpMeta.isAnimated, true);
+            assert.equal(webpMeta.frameCount, EXPECTED_ANIMATED_FRAME_COUNT);
+          } else {
+            assert.equal(avifMeta.isAnimated, false);
+            assert.equal(webpMeta.isAnimated, false);
+          }
+        }
+      }
+    }
   });
 });

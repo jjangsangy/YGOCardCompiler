@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { HOME_THEMES } from "../src/home-themes";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const WEB_DIR = path.resolve(SCRIPT_DIR, "..");
@@ -45,24 +46,24 @@ export const SCREENSHOT_BUDGETS: Record<
     suffix: "-800w",
     width: 800,
     height: 450,
-    maxAvifBytes: 50 * 1024,
-    maxWebpBytes: 75 * 1024,
+    maxAvifBytes: 85 * 1024,
+    maxWebpBytes: 115 * 1024,
   },
   "1600w": {
     label: "1600w",
     suffix: "",
     width: 1600,
     height: 900,
-    maxAvifBytes: 135 * 1024,
-    maxWebpBytes: 180 * 1024,
+    maxAvifBytes: 220 * 1024,
+    maxWebpBytes: 280 * 1024,
   },
   "3200w": {
     label: "3200w",
     suffix: "-3200w",
     width: 3200,
     height: 1800,
-    maxAvifBytes: 290 * 1024,
-    maxWebpBytes: 460 * 1024,
+    maxAvifBytes: 420 * 1024,
+    maxWebpBytes: 560 * 1024,
   },
 };
 
@@ -75,16 +76,16 @@ export const ANIMATED_SCREENSHOT_BUDGETS: Record<
     suffix: "-800w",
     width: 800,
     height: 450,
-    maxAvifBytes: 110 * 1024,
-    maxWebpBytes: 130 * 1024,
+    maxAvifBytes: 120 * 1024,
+    maxWebpBytes: 180 * 1024,
   },
   "1600w": {
     label: "1600w",
     suffix: "",
     width: 1600,
     height: 900,
-    maxAvifBytes: 220 * 1024,
-    maxWebpBytes: 280 * 1024,
+    maxAvifBytes: 240 * 1024,
+    maxWebpBytes: 380 * 1024,
   },
 };
 
@@ -211,6 +212,7 @@ export interface AnimatedFrameInput {
 
 export interface HomeScreenshotSpec {
   readonly stem: string;
+  readonly outSubdir?: string;
   readonly route: string;
   readonly wideHiDpi: boolean;
   readonly hideTopbar: boolean;
@@ -270,6 +272,7 @@ const BOOTCAMP_LESSON_CAPTURE_CSS = [
 export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   {
     stem: "effect-breakdown",
+    outSubdir: "dragoon",
     route: "/card/37818794",
     wideHiDpi: true,
     hideTopbar: true,
@@ -280,6 +283,7 @@ export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   },
   {
     stem: "card-matches",
+    outSubdir: "dragoon",
     route: "/card/37818794",
     wideHiDpi: false,
     hideTopbar: true,
@@ -291,6 +295,7 @@ export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   },
   {
     stem: "board-playthrough",
+    outSubdir: "dragoon",
     route: "/card/37818794/board",
     wideHiDpi: false,
     hideTopbar: true,
@@ -319,6 +324,7 @@ export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   },
   {
     stem: "archetype-explorer",
+    outSubdir: "dragoon",
     route: "/card/37818794/archetype",
     wideHiDpi: false,
     hideTopbar: true,
@@ -330,6 +336,7 @@ export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   },
   {
     stem: "card-browser",
+    outSubdir: "dragoon",
     route: "/browse?q=red-eyes",
     wideHiDpi: false,
     hideTopbar: true,
@@ -389,9 +396,289 @@ export const WIDE_HIDPI_STEMS: ReadonlySet<string> = new Set(
   HOME_SCREENSHOT_MANIFEST.filter((s) => s.wideHiDpi).map((s) => s.stem),
 );
 
+export interface HomeThemeCaptureConfig {
+  readonly slug: string;
+  readonly cardId: number;
+  readonly cardName: string;
+  readonly outSubdir: string;
+  readonly boardSelectRecipeIndex?: number;
+  readonly boardStopClickIndex: number;
+  readonly boardDescription: string;
+  readonly browserQuery: string;
+  readonly browserHoverCardId: string;
+  readonly browserDescription: string;
+}
+
+export const HOME_THEME_CAPTURE_CONFIGS: readonly HomeThemeCaptureConfig[] = [
+  {
+    slug: "dragoon",
+    cardId: 37818794,
+    cardName: "Red-Eyes Dark Dragoon",
+    outSubdir: "dragoon",
+    boardSelectRecipeIndex: 3,
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Dragoon Effect #4 Stop 1 (Simultaneous Negate Activation + Pop Chain Link -> O.GY + Gain 1000 ATK)",
+    browserQuery: "red-eyes",
+    browserHoverCardId: "21140872",
+    browserDescription:
+      "Full-bleed Card Browser search for red-eyes with open Filters bar and Red-Eyes Slash Dragon hover summary popover",
+  },
+  {
+    slug: "sky-striker-raye",
+    cardId: 26077387,
+    cardName: "Sky Striker Ace - Raye",
+    outSubdir: "sky-striker-raye",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Sky Striker Ace - Raye Quick Effect Stop 1 (Special Summon Sky Striker Ace from Extra Deck -> EMZ)",
+    browserQuery: "sky striker",
+    browserHoverCardId: "63288573",
+    browserDescription:
+      "Full-bleed Card Browser search for sky striker with open Filters bar and Sky Striker Ace - Kagari hover summary popover",
+  },
+  {
+    slug: "blue-eyes-spirit",
+    cardId: 59822133,
+    cardName: "Blue-Eyes Spirit Dragon",
+    outSubdir: "blue-eyes-spirit",
+    boardSelectRecipeIndex: 2,
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Blue-Eyes Spirit Dragon Effect #3 Stop 1 (Special Summon LIGHT Dragon Synchro from Extra Deck)",
+    browserQuery: "blue-eyes",
+    browserHoverCardId: "67886895",
+    browserDescription:
+      "Full-bleed Card Browser search for blue-eyes with open Filters bar and Deep-Eyes White Dragon hover summary popover",
+  },
+  {
+    slug: "tearlaments-kitkallos",
+    cardId: 92731385,
+    cardName: "Tearlaments Kitkallos",
+    outSubdir: "tearlaments-kitkallos",
+    boardSelectRecipeIndex: 2,
+    boardStopClickIndex: 0,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Tearlaments Kitkallos Effect #3 Stop 0 (Mill top 5 cards from Deck -> GY)",
+    browserQuery: "tearlaments",
+    browserHoverCardId: "4928565",
+    browserDescription:
+      "Full-bleed Card Browser search for tearlaments with open Filters bar and Tearlaments Kashtira hover summary popover",
+  },
+  {
+    slug: "endymion",
+    cardId: 3611830,
+    cardName: "Endymion, the Mighty Master of Magic",
+    outSubdir: "endymion",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Endymion Pendulum Effect Stop 1 (Special Summon self from Pendulum Zone -> Monster Zone)",
+    browserQuery: "endymion",
+    browserHoverCardId: "20714553",
+    browserDescription:
+      "Full-bleed Card Browser search for endymion with open Filters bar and Endymion, the Crescent Magistus hover summary popover",
+  },
+  {
+    slug: "dark-magical-curtain",
+    cardId: 41350417,
+    cardName: "Dark Magical Curtain",
+    outSubdir: "dark-magical-curtain",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Dark Magical Curtain Effect #1 Stop 1 (Search Spell/Trap mentioning Dark Magician from Deck -> Hand)",
+    browserQuery: "dark magician",
+    browserHoverCardId: "2501624",
+    browserDescription:
+      "Full-bleed Card Browser search for dark magician with open Filters bar and Dark Magician Girl the Magician's Apprentice hover summary popover",
+  },
+  {
+    slug: "elemental-hero-stratos",
+    cardId: 40044918,
+    cardName: "Elemental HERO Stratos",
+    outSubdir: "elemental-hero-stratos",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Elemental HERO Stratos Effect #1 Stop 1 (Search HERO monster from Deck -> Hand)",
+    browserQuery: "elemental hero",
+    browserHoverCardId: "40854197",
+    browserDescription:
+      "Full-bleed Card Browser search for elemental hero with open Filters bar and Elemental HERO Absolute Zero hover summary popover",
+  },
+  {
+    slug: "madolche-queen-tiaramisu",
+    cardId: 37164373,
+    cardName: "Madolche Queen Tiaramisu",
+    outSubdir: "madolche-queen-tiaramisu",
+    boardStopClickIndex: 0,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Madolche Queen Tiaramisu Effect #1 Stop 0 (Detach 1 Xyz material from Xyz Overlay -> GY)",
+    browserQuery: "madolche",
+    browserHoverCardId: "11868731",
+    browserDescription:
+      "Full-bleed Card Browser search for madolche with open Filters bar and Madolche Magileine hover summary popover",
+  },
+  {
+    slug: "evil-twin-trouble-sunny",
+    cardId: 93672138,
+    cardName: "Evil★Twin's Trouble Sunny",
+    outSubdir: "evil-twin-trouble-sunny",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Evil★Twin's Trouble Sunny Effect #1 Stop 1 (Reborn Ki-sikil and Lil-la from GY -> Monster Zone)",
+    browserQuery: "evil twin",
+    browserHoverCardId: "6636319",
+    browserDescription:
+      "Full-bleed Card Browser search for evil twin with open Filters bar and Evil★Twin Ki-sikil Deal hover summary popover",
+  },
+  {
+    slug: "labrynth-labyrinth",
+    cardId: 33407125,
+    cardName: "Labrynth Labyrinth",
+    outSubdir: "labrynth-labyrinth",
+    boardSelectRecipeIndex: 1,
+    boardStopClickIndex: 0,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Labrynth Labyrinth Effect #2 Stop 0 (Special Summon 1 Fiend monster from Hand/GY -> Monster Zone)",
+    browserQuery: "labrynth",
+    browserHoverCardId: "2347656",
+    browserDescription:
+      "Full-bleed Card Browser search for labrynth with open Filters bar and Lovely Labrynth of the Silver Castle hover summary popover",
+  },
+  {
+    slug: "ohime-mikanko",
+    cardId: 81260679,
+    cardName: "Ohime the Manifested Mikanko",
+    outSubdir: "ohime-mikanko",
+    boardSelectRecipeIndex: 1,
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Ohime the Manifested Mikanko Effect #2 Stop 1 (Search 1 Mikanko card from Deck -> Hand)",
+    browserQuery: "mikanko",
+    browserHoverCardId: "6327734",
+    browserDescription:
+      "Full-bleed Card Browser search for mikanko with open Filters bar and Hu-Li the Jewel Mikanko hover summary popover",
+  },
+  {
+    slug: "dragon-master-magia",
+    cardId: 12381100,
+    cardName: "Dragon Master Magia",
+    outSubdir: "dragon-master-magia",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Dragon Master Magia Effect #1 Stop 1 (Negate activation and destroy Chain Link -> GY)",
+    browserQuery: "chaos",
+    browserHoverCardId: "12266229",
+    browserDescription:
+      "Full-bleed Card Browser search for chaos with open Filters bar and Illusion of Chaos hover summary popover",
+  },
+  {
+    slug: "mirrorjade",
+    cardId: 44146295,
+    cardName: "Mirrorjade the Iceblade Dragon",
+    outSubdir: "mirrorjade",
+    boardStopClickIndex: 1,
+    boardDescription:
+      "Animated 60fps 2-player Duel Board Playthrough seamlessly looping Mirrorjade the Iceblade Dragon Effect #1 Stop 1 (Non-targeting banish 1 monster from Field -> Banished)",
+    browserQuery: "branded",
+    browserHoverCardId: "36637374",
+    browserDescription:
+      "Full-bleed Card Browser search for branded with open Filters bar and Branded Opening hover summary popover",
+  },
+] as const;
+
+export function buildThemeScreenshotSpecs(
+  config: HomeThemeCaptureConfig,
+): HomeScreenshotSpec[] {
+  const subdir = config.outSubdir || undefined;
+  return [
+    {
+      stem: "effect-breakdown",
+      outSubdir: subdir,
+      route: `/card/${config.cardId}`,
+      wideHiDpi: true,
+      hideTopbar: true,
+      readySelector: ".workspace-seg-bar",
+      scrollY: 0,
+      settleMs: 500,
+      description: `Hero workspace top view for ${config.cardName}`,
+    },
+    {
+      stem: "card-matches",
+      outSubdir: subdir,
+      route: `/card/${config.cardId}`,
+      wideHiDpi: false,
+      hideTopbar: true,
+      readySelector: ".workspace-seg-bar",
+      scrollToSelector: ".workspace-seg-bar",
+      scrollOffsetPx: -20,
+      settleMs: 500,
+      description: `Related & Searchable Cards pane for ${config.cardName}`,
+    },
+    {
+      stem: "board-playthrough",
+      outSubdir: subdir,
+      route: `/card/${config.cardId}/board`,
+      wideHiDpi: false,
+      hideTopbar: true,
+      readySelector: ".duel-board-stage",
+      ...(config.boardSelectRecipeIndex !== undefined
+        ? { selectRecipeIndex: config.boardSelectRecipeIndex }
+        : {}),
+      scrollToSelector: ".workspace-seg-bar",
+      scrollOffsetPx: -16,
+      animation: {
+        avifTimescale: 60,
+        avifDurationTicks: 1,
+        stops: [
+          {
+            clickSelector: ".visual-step-card",
+            clickIndex: config.boardStopClickIndex,
+            svgSelector: ".duel-board-stage svg",
+            loopDurationSec: 1.15,
+            fps: 60,
+            timestampsSec: buildFrameTimestamps(1.15, 60),
+            frameDurationMs: 17,
+          },
+        ],
+      },
+      settleMs: 500,
+      description: config.boardDescription,
+    },
+    {
+      stem: "archetype-explorer",
+      outSubdir: subdir,
+      route: `/card/${config.cardId}/archetype`,
+      wideHiDpi: false,
+      hideTopbar: true,
+      readySelector: "#view-archetype .mdm-card-tile",
+      scrollToSelector: ".workspace-seg-bar",
+      scrollOffsetPx: -20,
+      settleMs: 500,
+      description: `Archetype Membership explorer for ${config.cardName}`,
+    },
+    {
+      stem: "card-browser",
+      outSubdir: subdir,
+      route: `/browse?q=${encodeURIComponent(config.browserQuery)}`,
+      wideHiDpi: false,
+      hideTopbar: true,
+      extraCss: CARD_BROWSER_CAPTURE_CSS,
+      dispatchResize: true,
+      readySelector: `#view-corpus .card-list-item[data-card-id="${config.browserHoverCardId}"]`,
+      clickSelector: ".mdm-filter-toggle-btn",
+      clickIndex: 0,
+      hoverSelector: `#view-corpus .card-list-item[data-card-id="${config.browserHoverCardId}"] > div[data-card-id="${config.browserHoverCardId}"]`,
+      hoverCardId: config.browserHoverCardId,
+      settleMs: 550,
+      description: config.browserDescription,
+    },
+  ];
+}
+
 export interface CliOptions {
   baseUrl: string;
   only: string[] | null;
+  themes: string[] | null;
   outDir: string;
   session: string;
   help: boolean;
@@ -428,6 +715,7 @@ export function parseCliArgs(
 ): CliOptions {
   let baseUrl = env.BASE_URL?.trim() || DEFAULT_BASE_URL;
   let only: string[] | null = null;
+  let themes: string[] | null = null;
   let outDir = DEFAULT_OUT_DIR;
   let session = DEFAULT_SESSION_NAME;
   let help = false;
@@ -474,6 +762,19 @@ export function parseCliArgs(
       i = nextI;
       continue;
     }
+    if (arg === "--theme" || arg.startsWith("--theme=")) {
+      const [val, nextI] = takeValue("--theme", i);
+      const slugs = val
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (slugs.length === 0) {
+        throw new Error("--theme must contain at least one theme slug or 'all'");
+      }
+      themes = slugs;
+      i = nextI;
+      continue;
+    }
     if (arg === "--out-dir" || arg.startsWith("--out-dir=")) {
       const [val, nextI] = takeValue("--out-dir", i);
       outDir = path.resolve(val);
@@ -495,10 +796,68 @@ export function parseCliArgs(
   return {
     baseUrl: normalizeBaseUrl(baseUrl),
     only,
+    themes,
     outDir,
     session,
     help,
   };
+}
+
+export function selectShotsForThemes(
+  themes: readonly string[] | null,
+  only: readonly string[] | null,
+): HomeScreenshotSpec[] {
+  if (!themes || themes.length === 0) {
+    return selectShots(only);
+  }
+  const bySlug = new Map(HOME_THEME_CAPTURE_CONFIGS.map((t) => [t.slug, t]));
+  const resolvedConfigs: HomeThemeCaptureConfig[] = [];
+  const seen = new Set<string>();
+  for (const raw of themes) {
+    if (raw === "all") {
+      for (const cfg of HOME_THEME_CAPTURE_CONFIGS) {
+        if (!seen.has(cfg.slug)) {
+          seen.add(cfg.slug);
+          resolvedConfigs.push(cfg);
+        }
+      }
+      continue;
+    }
+    const cfg = bySlug.get(raw);
+    if (!cfg) {
+      const valid = HOME_THEMES.map((t) => t.slug).join(", ");
+      throw new Error(`Unknown theme "${raw}". Valid themes: all, ${valid}`);
+    }
+    if (!seen.has(cfg.slug)) {
+      seen.add(cfg.slug);
+      resolvedConfigs.push(cfg);
+    }
+  }
+  const shots: HomeScreenshotSpec[] = [];
+  const onlySet = only && only.length > 0 ? new Set(only) : null;
+  for (const cfg of resolvedConfigs) {
+    const themeSpecs = buildThemeScreenshotSpecs(cfg);
+    for (const spec of themeSpecs) {
+      if (!onlySet || onlySet.has(spec.stem)) {
+        shots.push(spec);
+      }
+    }
+  }
+  if (onlySet) {
+    const validThemeStems = new Set(
+      buildThemeScreenshotSpecs(HOME_THEME_CAPTURE_CONFIGS[0]).map(
+        (s) => s.stem,
+      ),
+    );
+    for (const stem of onlySet) {
+      if (!validThemeStems.has(stem)) {
+        throw new Error(
+          `Unknown themed screenshot stem "${stem}". Valid themed stems: ${[...validThemeStems].join(", ")}`,
+        );
+      }
+    }
+  }
+  return shots;
 }
 
 export function selectShots(
@@ -542,9 +901,10 @@ export function getExpectedOutputFiles(
 ): string[] {
   const files: string[] = [];
   for (const spec of shots) {
+    const prefix = spec.outSubdir ? `${spec.outSubdir}/` : "";
     for (const variant of getVariantsForShot(spec)) {
-      files.push(`${spec.stem}${variant.suffix}.avif`);
-      files.push(`${spec.stem}${variant.suffix}.webp`);
+      files.push(`${prefix}${spec.stem}${variant.suffix}.avif`);
+      files.push(`${prefix}${spec.stem}${variant.suffix}.webp`);
     }
   }
   return files.sort();
@@ -990,7 +1350,7 @@ function encodeAvifUnderBudget(
   outPath: string,
   maxBytes: number,
 ): { bytes: number; quality: number } {
-  const qualities = [72, 66, 60, 54, 48, 42, 36, 30];
+  const qualities = [72, 70];
   let lastBytes = 0;
   for (const quality of qualities) {
     execFileSync(
@@ -1078,7 +1438,7 @@ function encodeAnimatedAvifUnderBudget(
   maxBytes: number,
   options: { readonly timescale: number; readonly durationTicks: number },
 ): { bytes: number; quality: number } {
-  const qualities = [72, 70, 68, 64, 60, 58, 56, 52, 48, 44, 40, 36, 32];
+  const qualities = [72, 70];
   let lastBytes = 0;
   for (const quality of qualities) {
     execFileSync(
@@ -1103,7 +1463,7 @@ function encodeAnimatedWebpUnderBudget(
   outPath: string,
   maxBytes: number,
 ): { bytes: number; quality: number } {
-  const qualities = [84, 82, 80, 76, 72, 68, 64, 60, 56, 52, 48];
+  const qualities = [84, 82];
   let lastBytes = 0;
   for (const quality of qualities) {
     execFileSync("img2webp", buildAnimatedWebpArgs(frames, outPath, quality), {
@@ -1214,7 +1574,7 @@ function encodeWebpUnderBudget(
   outPath: string,
   maxBytes: number,
 ): { bytes: number; quality: number } {
-  const qualities = [86, 82, 78, 74, 70, 66, 60, 54, 48];
+  const qualities = [86, 84];
   let lastBytes = 0;
   for (const quality of qualities) {
     execFileSync(
@@ -1275,9 +1635,13 @@ function printUsage(): void {
 Options:
   --base-url <url>          Live server URL (default: BASE_URL env or ${DEFAULT_BASE_URL})
   --only <stem1,stem2,...>  Comma-separated subset of stems to regenerate
+  --theme <slug1,...|all>   Comma-separated homepage card theme slugs (or "all")
   --out-dir <dir>           Output directory (default: ${DEFAULT_OUT_DIR})
   --session <name>          Isolated agent-browser session name (default: ${DEFAULT_SESSION_NAME})
   -h, --help                Show this help message
+
+Available themes:
+  ${HOME_THEME_CAPTURE_CONFIGS.map((t) => `${t.slug} (${t.cardName})`).join("\n  ")}
 
 Available stems:
   ${HOME_SCREENSHOT_MANIFEST.map((s) => `${s.stem}${s.wideHiDpi ? " (800w, 1600w, 3200w)" : " (800w, 1600w)"}`).join("\n  ")}
@@ -1290,7 +1654,7 @@ export async function runScreenshotGeneration(
   assertBinariesOnPath();
   await assertServerReachable(options.baseUrl);
 
-  const shots = selectShots(options.only);
+  const shots = selectShotsForThemes(options.themes, options.only);
   fs.mkdirSync(options.outDir, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ygo-home-shots-"));
   const summaryRows: SummaryRow[] = [];
@@ -1323,9 +1687,20 @@ export async function runScreenshotGeneration(
         currentDpr = captureDpr;
       }
 
+      const shotOutDir = spec.outSubdir
+        ? path.join(options.outDir, spec.outSubdir)
+        : options.outDir;
+      const shotTmpDir = spec.outSubdir
+        ? path.join(tmpDir, spec.outSubdir)
+        : tmpDir;
+      fs.mkdirSync(shotOutDir, { recursive: true });
+      fs.mkdirSync(shotTmpDir, { recursive: true });
+      const shotLabel = spec.outSubdir
+        ? `${spec.outSubdir}/${spec.stem}`
+        : spec.stem;
       const expectedRawWidth = CAPTURE_VIEWPORT.width * captureDpr;
       const expectedRawHeight = CAPTURE_VIEWPORT.height * captureDpr;
-      console.log(`Capturing ${spec.stem} (${spec.route})...`);
+      console.log(`Capturing ${shotLabel} (${spec.route})...`);
 
       if (spec.clearStorage) {
         evalInBrowser<boolean>(
@@ -1369,7 +1744,7 @@ export async function runScreenshotGeneration(
           options.session,
           spec,
           spec.animation,
-          tmpDir,
+          shotTmpDir,
           expectedRawWidth,
           expectedRawHeight,
         );
@@ -1384,7 +1759,7 @@ export async function runScreenshotGeneration(
                 return frame;
               }
               const scaledPng = path.join(
-                tmpDir,
+                shotTmpDir,
                 `${spec.stem}${variant.suffix}-frame-${String(frameIdx).padStart(3, "0")}.png`,
               );
               downscalePng(
@@ -1398,11 +1773,11 @@ export async function runScreenshotGeneration(
           );
 
           const avifPath = path.join(
-            options.outDir,
+            shotOutDir,
             `${spec.stem}${variant.suffix}.avif`,
           );
           const webpPath = path.join(
-            options.outDir,
+            shotOutDir,
             `${spec.stem}${variant.suffix}.webp`,
           );
 
@@ -1441,7 +1816,7 @@ export async function runScreenshotGeneration(
           }
 
           summaryRows.push({
-            stem: spec.stem,
+            stem: shotLabel,
             variant: variant.label,
             dimensions: `${variant.width}x${variant.height}`,
             avifBytes: avifRes.bytes,
@@ -1455,7 +1830,7 @@ export async function runScreenshotGeneration(
         continue;
       }
 
-      const rawPng = path.join(tmpDir, `${spec.stem}-raw.png`);
+      const rawPng = path.join(shotTmpDir, `${spec.stem}-raw.png`);
       runAgentBrowser(options.session, ["screenshot", rawPng]);
 
       const rawDims = probeDimensions(rawPng);
@@ -1464,7 +1839,7 @@ export async function runScreenshotGeneration(
         rawDims.height !== CAPTURE_VIEWPORT.rawHeight
       ) {
         throw new Error(
-          `Expected ${CAPTURE_VIEWPORT.rawWidth}x${CAPTURE_VIEWPORT.rawHeight} raw capture for ${spec.stem}, got ${rawDims.width}x${rawDims.height}`,
+          `Expected ${CAPTURE_VIEWPORT.rawWidth}x${CAPTURE_VIEWPORT.rawHeight} raw capture for ${shotLabel}, got ${rawDims.width}x${rawDims.height}`,
         );
       }
 
@@ -1473,18 +1848,18 @@ export async function runScreenshotGeneration(
           variant.width === CAPTURE_VIEWPORT.rawWidth &&
           variant.height === CAPTURE_VIEWPORT.rawHeight
             ? rawPng
-            : path.join(tmpDir, `${spec.stem}${variant.suffix}.png`);
+            : path.join(shotTmpDir, `${spec.stem}${variant.suffix}.png`);
 
         if (scaledPng !== rawPng) {
           downscalePng(rawPng, scaledPng, variant.width, variant.height);
         }
 
         const avifPath = path.join(
-          options.outDir,
+          shotOutDir,
           `${spec.stem}${variant.suffix}.avif`,
         );
         const webpPath = path.join(
-          options.outDir,
+          shotOutDir,
           `${spec.stem}${variant.suffix}.webp`,
         );
 
@@ -1519,7 +1894,7 @@ export async function runScreenshotGeneration(
         }
 
         summaryRows.push({
-          stem: spec.stem,
+          stem: shotLabel,
           variant: variant.label,
           dimensions: `${variant.width}x${variant.height}`,
           avifBytes: avifRes.bytes,

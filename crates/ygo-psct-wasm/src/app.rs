@@ -1641,19 +1641,60 @@ pub fn AppShell() -> Element {
                         to: toggle_browse_route,
                         class: if overlay_is_open { "tab-btn browse-overlay-btn active" } else { "tab-btn browse-overlay-btn" },
                         id: "open-browser-btn",
-                        "⊞ Browse Cards"
+                        svg {
+                            class: "topbar-action-icon",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            "aria-hidden": "true",
+                            "focusable": "false",
+                            rect { x: "3", y: "3", width: "7", height: "7", rx: "1.5" }
+                            rect { x: "14", y: "3", width: "7", height: "7", rx: "1.5" }
+                            rect { x: "14", y: "14", width: "7", height: "7", rx: "1.5" }
+                            rect { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }
+                        }
+                        "Browse Cards"
                     }
                     Link {
                         to: Route::Bootcamp { q: q.clone() },
                         id: "open-bootcamp-btn",
                         class: if is_bootcamp_route { "tab-btn bootcamp-nav-btn active" } else { "tab-btn bootcamp-nav-btn" },
                         "aria-current": is_bootcamp_route.then_some("page"),
+                        svg {
+                            class: "topbar-action-icon",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            "aria-hidden": "true",
+                            "focusable": "false",
+                            path { d: "M22 10v6M2 10l10-5 10 5-10 5z" }
+                            path { d: "M6 12v5c3 3 9 3 12 0v-5" }
+                        }
                         "Bootcamp"
                     }
                     Link {
                         to: toggle_studio_route,
                         class: if is_studio_active { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
                         id: "toggle-studio-btn",
+                        svg {
+                            class: "topbar-action-icon",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            "aria-hidden": "true",
+                            "focusable": "false",
+                            path { d: "M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6" }
+                            path { d: "M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4Z" }
+                        }
                         "Custom Card"
                     }
                     button {

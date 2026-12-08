@@ -105,6 +105,17 @@ cp -rf source dest          # NOT: cp -r source dest
   (cd web && bunx tsc --noEmit)
   ```
 
+## Mandatory WASM Build, Frontend Build & Visual Verification
+
+- **Always build WASM and the frontend bundle after UI/WASM/web changes**: Whenever you modify `crates/ygo-psct-wasm`, `crates/ygo-psct-core` behavior rendered in the browser, or `web/`, you **must** rebuild both the WASM package and the production frontend bundle (never rely on `cargo check`/`clippy` alone):
+  ```bash
+  # From web/
+  bun run build:wasm
+  bun run build
+  ```
+- **Always visually verify your changes in a real browser against `http://localhost:8080`**: After building, run `agent-browser` CLI commands directly against the existing dev/preview server on `http://localhost:8080`, capture screenshot(s) into a gitignored directory (such as `target/visual-check/`), and inspect them directly with `read_file` to confirm that the change renders cleanly, actually fixes the issue, and introduces no layout/alignment regressions (checking both desktop and narrow/mobile viewports when layout or navigation changes). Close `agent-browser` when finished.
+- **FORBIDDEN — Creating, Destroying, or Modifying Host Servers/Processes, or Wrapping `agent-browser` in Scripts**: Agents are **never** allowed to start, stop, kill, or modify servers or background processes on the host machine (e.g., never spawn `vite`, `bun run dev`, `bun run preview`, or `kill`/`pkill` host servers), and must **never** wrap `agent-browser` inside a Node/Bun/shell script. Always invoke `agent-browser` directly as CLI commands against the server already running on port `8080`.
+
 ## Oracle Compliance Reporting & Ratchet Workflow (`oracle-report`)
 
 The compiler's 32-bit CDB `EngineCategory` oracle, Cross-Pass internal sync invariants, and Structural/Prompt checks are shared between `tests/oracle_corpus.rs` and the dedicated `oracle-report` crate (`crates/oracle-report/src/{lib,main,watermarks,cdb,lua_oracle,masks,evaluator,render}.rs` and Askama templates in `crates/oracle-report/templates/`). Normal `cargo nextest` runs enforce ratchet watermarks in memory and **never** write report files to disk.

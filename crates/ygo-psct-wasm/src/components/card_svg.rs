@@ -534,38 +534,36 @@ pub fn CardSvgView(
                         height: "86",
                     }
                 }
-                if !is_hover_preview {
-                    linearGradient {
-                        id: "{shimmer_grad_id}",
-                        x1: "0%",
-                        y1: "0%",
-                        x2: "100%",
-                        y2: "22%",
-                        stop {
-                            offset: "0%",
-                            "stop-color": "#0F172A",
-                            "stop-opacity": "0.0",
-                        }
-                        stop {
-                            offset: "36%",
-                            "stop-color": "#94A3B8",
-                            "stop-opacity": "0.16",
-                        }
-                        stop {
-                            offset: "50%",
-                            "stop-color": "#F8FAFC",
-                            "stop-opacity": "0.38",
-                        }
-                        stop {
-                            offset: "64%",
-                            "stop-color": "#94A3B8",
-                            "stop-opacity": "0.16",
-                        }
-                        stop {
-                            offset: "100%",
-                            "stop-color": "#0F172A",
-                            "stop-opacity": "0.0",
-                        }
+                linearGradient {
+                    id: "{shimmer_grad_id}",
+                    x1: "0%",
+                    y1: "0%",
+                    x2: "100%",
+                    y2: "22%",
+                    stop {
+                        offset: "0%",
+                        "stop-color": "#0F172A",
+                        "stop-opacity": "0.0",
+                    }
+                    stop {
+                        offset: "36%",
+                        "stop-color": "#94A3B8",
+                        "stop-opacity": "0.16",
+                    }
+                    stop {
+                        offset: "50%",
+                        "stop-color": "#F8FAFC",
+                        "stop-opacity": "0.38",
+                    }
+                    stop {
+                        offset: "64%",
+                        "stop-color": "#94A3B8",
+                        "stop-opacity": "0.16",
+                    }
+                    stop {
+                        offset: "100%",
+                        "stop-color": "#0F172A",
+                        "stop-opacity": "0.0",
                     }
                 }
             }
@@ -693,51 +691,49 @@ pub fn CardSvgView(
                 "preserveAspectRatio": "{art_preserve_aspect_ratio}",
                 "clip-path": "{clip_url}",
             }
-            if !is_hover_preview {
-                g {
-                    class: "ygo-card-artwork-loading-overlay",
-                    "clip-path": "{clip_url}",
-                    "pointer-events": "none",
-                    "aria-hidden": "true",
-                    rect {
-                        class: "ygo-art-skeleton-backdrop",
-                        x: "{art.x}",
-                        y: "{art.y}",
-                        width: "{art.width}",
-                        height: "{art.height}",
-                        fill: "#090D16",
-                        "fill-opacity": "0.32",
-                    }
-                    rect {
-                        class: "ygo-art-skeleton-shimmer",
-                        x: "{art.x}",
-                        y: "{art.y}",
-                        width: "{art.width}",
-                        height: "{art.height}",
-                        fill: "{shimmer_grad_url}",
-                    }
-                    circle {
-                        class: "ygo-art-skeleton-pulse-ring",
-                        cx: "{art_loading_cx}",
-                        cy: "{art_loading_cy}",
-                        r: "68",
-                        fill: "none",
-                        stroke: "#93C5FD",
-                        "stroke-opacity": "0.58",
-                        "stroke-width": "5",
-                        "stroke-dasharray": "96 48",
-                    }
-                    circle {
-                        class: "ygo-art-skeleton-pulse-core",
-                        cx: "{art_loading_cx}",
-                        cy: "{art_loading_cy}",
-                        r: "42",
-                        fill: "none",
-                        stroke: "#FDE68A",
-                        "stroke-opacity": "0.48",
-                        "stroke-width": "3",
-                        "stroke-dasharray": "44 28",
-                    }
+            g {
+                class: "ygo-card-artwork-loading-overlay",
+                "clip-path": "{clip_url}",
+                "pointer-events": "none",
+                "aria-hidden": "true",
+                rect {
+                    class: "ygo-art-skeleton-backdrop",
+                    x: "{art.x}",
+                    y: "{art.y}",
+                    width: "{art.width}",
+                    height: "{art.height}",
+                    fill: "#090D16",
+                    "fill-opacity": "0.32",
+                }
+                rect {
+                    class: "ygo-art-skeleton-shimmer",
+                    x: "{art.x}",
+                    y: "{art.y}",
+                    width: "{art.width}",
+                    height: "{art.height}",
+                    fill: "{shimmer_grad_url}",
+                }
+                circle {
+                    class: "ygo-art-skeleton-pulse-ring",
+                    cx: "{art_loading_cx}",
+                    cy: "{art_loading_cy}",
+                    r: "68",
+                    fill: "none",
+                    stroke: "#93C5FD",
+                    "stroke-opacity": "0.58",
+                    "stroke-width": "5",
+                    "stroke-dasharray": "96 48",
+                }
+                circle {
+                    class: "ygo-art-skeleton-pulse-core",
+                    cx: "{art_loading_cx}",
+                    cy: "{art_loading_cy}",
+                    r: "42",
+                    fill: "none",
+                    stroke: "#FDE68A",
+                    "stroke-opacity": "0.48",
+                    "stroke-width": "3",
+                    "stroke-dasharray": "44 28",
                 }
             }
             if style.is_pendulum {
@@ -1703,5 +1699,126 @@ mod tests {
         );
         assert!((11.0..22.5).contains(&hover_px));
         assert!((1.08..=1.18).contains(&hover_lh));
+    }
+
+    #[test]
+    fn artwork_loading_animations_stay_live_and_render_in_hero_and_hover_svg() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::requirement_drawer::tests::{
+            find_rule_prop, parse_css_blocks_in_scope, strip_css_comments, ParsedCssRule,
+        };
+        use dioxus::dioxus_core::VirtualDom;
+
+        let css_raw = include_str!("../../../../web/styles.css");
+        let css_clean = strip_css_comments(css_raw);
+        let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&css_clean, None, &mut rules);
+
+        let reduced_media = Some("(prefers-reduced-motion: reduce)");
+        for sel in [
+            ".mdm-tile-art-wrap::before",
+            ".mdm-tile-art-wrap::after",
+            ".card-list-loading-spinner",
+            ".ygo-art-skeleton-shimmer",
+            ".ygo-art-skeleton-pulse-ring",
+            ".ygo-art-skeleton-pulse-core",
+        ] {
+            for forbidden_prop in [
+                "animation",
+                "animation-duration",
+                "animation-play-state",
+                "transform",
+            ] {
+                assert_eq!(
+                    find_rule_prop(&rules, reduced_media, sel, forbidden_prop),
+                    None,
+                    "{sel} must not override `{forbidden_prop}` under prefers-reduced-motion: reduce"
+                );
+            }
+        }
+
+        // Verify CardSvgView renders the loading overlay & prefixed shimmer gradient for both hero and hover preview.
+        #[derive(Props, Clone, PartialEq)]
+        struct CardSvgLoadingHarnessProps {
+            card: CardData,
+            doc: Rc<CardDocument>,
+            svg_id_prefix: &'static str,
+            is_hover_preview: bool,
+        }
+
+        #[component]
+        fn CardSvgLoadingHarness(props: CardSvgLoadingHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_conjunction = use_signal(|| None::<ConjunctionKind>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let empty_steps: Rc<[VisualStep]> = Rc::from([]);
+            rsx! {
+                CardSvgView {
+                    card: props.card.clone(),
+                    document: Rc::clone(&props.doc),
+                    visual_steps: empty_steps,
+                    art_url: Some(format!(
+                        "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg",
+                        props.card.id
+                    )),
+                    active_step_idx,
+                    active_step_range,
+                    active_conjunction,
+                    active_query,
+                    is_playing,
+                    on_toggle_link_marker: move |_| {},
+                    svg_id_prefix: props.svg_id_prefix,
+                    is_hover_preview: props.is_hover_preview,
+                }
+            }
+        }
+
+        let index = CardIndex::cached_corpus_index();
+        let dm = index.get_card(46986414).expect("Dark Magician");
+        let dm_doc = Rc::new(compile_card(dm, Some(index)));
+
+        for (prefix, is_hover) in [("", false), ("hover-", true)] {
+            let mut vdom = VirtualDom::new_with_props(
+                CardSvgLoadingHarness,
+                CardSvgLoadingHarnessProps {
+                    card: dm.clone(),
+                    doc: Rc::clone(&dm_doc),
+                    svg_id_prefix: prefix,
+                    is_hover_preview: is_hover,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+
+            assert_eq!(
+                dom.find_by_class(0, "ygo-card-artwork-loading-overlay")
+                    .len(),
+                1,
+                "CardSvgView (is_hover_preview={is_hover}) must render .ygo-card-artwork-loading-overlay"
+            );
+            assert_eq!(
+                dom.find_by_class(0, "ygo-art-skeleton-shimmer").len(),
+                1,
+                "CardSvgView (is_hover_preview={is_hover}) must render .ygo-art-skeleton-shimmer"
+            );
+            assert_eq!(
+                dom.find_by_class(0, "ygo-art-skeleton-pulse-ring").len(),
+                1,
+                "CardSvgView (is_hover_preview={is_hover}) must render .ygo-art-skeleton-pulse-ring"
+            );
+            assert_eq!(
+                dom.find_by_class(0, "ygo-art-skeleton-pulse-core").len(),
+                1,
+                "CardSvgView (is_hover_preview={is_hover}) must render .ygo-art-skeleton-pulse-core"
+            );
+            let expected_grad_id = format!("{prefix}art-shimmer-grad-{}", dm.id);
+            assert_eq!(
+                dom.find_by_attr(0, "id", Some(&expected_grad_id)).len(),
+                1,
+                "CardSvgView (is_hover_preview={is_hover}) must define shimmer gradient #{expected_grad_id}"
+            );
+        }
     }
 }

@@ -870,6 +870,21 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       topbar.includes('id="boot-shortcuts-btn"'),
       "#boot-topbar must include #boot-shortcuts-btn next to Custom Card for zero layout shift",
     );
+    for (const btnId of [
+      "boot-browse-btn",
+      "boot-bootcamp-btn",
+      "boot-studio-btn",
+    ]) {
+      const btnMatch = topbar.match(
+        new RegExp(`<a[^>]*id="${btnId}"[^>]*>[\\s\\S]*?<\\/a>`, "i"),
+      );
+      assert.ok(btnMatch, `expected #${btnId} anchor in #boot-topbar`);
+      assert.ok(
+        btnMatch[0].includes('class="topbar-action-icon"') &&
+          btnMatch[0].includes('aria-hidden="true"'),
+        `#${btnId} must render an aria-hidden .topbar-action-icon SVG matching AppShell`,
+      );
+    }
     assert.ok(
       topbar.includes('class="topbar-search-hint"'),
       "#boot-topbar search input must include the muted / keycap hint",

@@ -2721,16 +2721,6 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mdm-tile-art-wrap::before,
-  .mdm-tile-art-wrap::after,
-  .card-list-loading-spinner,
-  .ygo-art-skeleton-shimmer,
-  .ygo-art-skeleton-pulse-ring,
-  .ygo-art-skeleton-pulse-core {
-    animation: none !important;
-    transform: none !important;
-  }
-
   .card-list-thumb,
   .req-pill-thumb,
   .ygo-card-artwork-image,
@@ -7763,6 +7753,10 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 .card-hover-preview .ygo-card-artwork-image {
   transition: none;
   filter: none;
+}
+
+.card-hover-preview .ygo-card-artwork-loading-overlay {
+  transition: none;
 }
 
 /* Gentle Density Calibration for Short or Narrow Desktop/Tablet Viewports (1280x720, 1024x768, 960x900) */

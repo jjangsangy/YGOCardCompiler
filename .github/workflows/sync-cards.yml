@@ -10,8 +10,6 @@ name: Sync Cards & Deploy to GitHub Pages
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -21,6 +19,10 @@ jobs:
   build:
     name: Build Card Data, WASM & Static Site
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -75,6 +77,7 @@ jobs:
           --strings-conf data/strings.conf
           --strings-delta data/strings-delta.conf
           --output-dir web/public/data
+          --summary-json target/sync-summary.json
 
       - name: Install web dependencies
         working-directory: web
@@ -110,6 +113,31 @@ jobs:
           --status-level fail --final-status-level fail
           -E 'not test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
 
+      - name: Check CDB oracle watermarks against live BabelCDB (advisory)
+        continue-on-error: true
+        run: >
+          cargo nextest run -p oracle-report
+          --status-level fail --final-status-level fail
+          -E 'binary(oracle_corpus) & test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
+
+      - name: Stage weekly release artifacts
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p target/weekly-release-assets
+          cp -f web/dist/data/cards-index.bin target/weekly-release-assets/cards-index.bin
+          cp -f web/dist/data/popularity.bin target/weekly-release-assets/popularity.bin
+          cp -f web/public/data/manifest.json target/weekly-release-assets/manifest.json
+          cp -f target/sync-summary.json target/weekly-release-assets/sync-summary.json
+
+      - name: Upload weekly release artifacts
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-release-assets
+          path: target/weekly-release-assets
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v6
 
@@ -122,6 +150,9 @@ jobs:
     name: Deploy to ygocardcompiler.site
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -129,3 +160,36 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  release:
+    name: Update Manifest, README & Publish Weekly Release
+    needs: [build, deploy]
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Download weekly release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: weekly-release-assets
+          path: target/weekly-release-assets
+
+      - name: Sync manifest/README to main and publish weekly GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          bun web/scripts/weekly-release.ts
+          --repo-dir .
+          --assets-dir target/weekly-release-assets
+          --branch main
+          --remote origin

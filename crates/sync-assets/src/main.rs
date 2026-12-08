@@ -14,6 +14,7 @@ pub use crate::pack::{
     MAX_PACK_CHUNK_BYTES,
 };
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -21,6 +22,108 @@ use std::path::{Path, PathBuf};
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::{ArchetypeEntry, CardIndex};
 use ygo_psct_core::types::CardData;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCardChange {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncMigratedCard {
+    pub old_id: u32,
+    pub new_id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunSummary {
+    pub prev_card_count: usize,
+    pub card_count: usize,
+    pub prev_archetype_count: usize,
+    pub archetype_count: usize,
+    pub added_count: usize,
+    pub updated_count: usize,
+    pub migrated_count: usize,
+    pub added_cards: Vec<SyncCardChange>,
+    pub updated_cards: Vec<SyncCardChange>,
+    pub migrated_prerelease: Vec<SyncMigratedCard>,
+    pub release_dates_count: usize,
+    pub popularity_ranks_count: usize,
+    pub index_bytes: usize,
+    pub has_card_changes: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_sync_run_summary(
+    index: &CardIndex,
+    manifest: &AssetManifest,
+    diff: &SyncDiffReport,
+    prev_card_count: usize,
+    prev_archetype_count: usize,
+    pop_ranked_count: usize,
+    index_bytes: usize,
+) -> SyncRunSummary {
+    let mut added_cards: Vec<SyncCardChange> = diff
+        .added_ids
+        .iter()
+        .map(|&id| SyncCardChange {
+            id,
+            name: index
+                .get_card(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Card #{id}")),
+        })
+        .collect();
+    added_cards.sort_by_key(|c| c.id);
+
+    let mut updated_cards: Vec<SyncCardChange> = diff
+        .updated_ids
+        .iter()
+        .map(|&id| SyncCardChange {
+            id,
+            name: index
+                .get_card(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Card #{id}")),
+        })
+        .collect();
+    updated_cards.sort_by_key(|c| c.id);
+
+    let mut migrated_prerelease: Vec<SyncMigratedCard> = diff
+        .migrated_prerelease
+        .iter()
+        .map(|(old_id, new_id, name)| SyncMigratedCard {
+            old_id: *old_id,
+            new_id: *new_id,
+            name: name.clone(),
+        })
+        .collect();
+    migrated_prerelease.sort_by_key(|m| (m.new_id, m.old_id));
+
+    let has_card_changes = !added_cards.is_empty()
+        || !updated_cards.is_empty()
+        || !migrated_prerelease.is_empty()
+        || prev_card_count != manifest.card_count
+        || prev_archetype_count != manifest.archetype_count;
+
+    SyncRunSummary {
+        prev_card_count,
+        card_count: manifest.card_count,
+        prev_archetype_count,
+        archetype_count: manifest.archetype_count,
+        added_count: added_cards.len(),
+        updated_count: updated_cards.len(),
+        migrated_count: migrated_prerelease.len(),
+        added_cards,
+        updated_cards,
+        migrated_prerelease,
+        release_dates_count: manifest.release_dates.len(),
+        popularity_ranks_count: pop_ranked_count,
+        index_bytes,
+        has_card_changes,
+    }
+}
 
 fn load_archetypes_from_sources(
     strings_conf_path: Option<&Path>,
@@ -62,12 +165,18 @@ fn load_cards_from_sources(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
+    let _ = run_sync_assets_args(&args)?;
+    Ok(())
+}
+
+fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::error::Error>> {
     let mut output_dir = PathBuf::from("web/public/data");
     let mut strings_conf_path: Option<PathBuf> = None;
     let mut strings_delta_path: Option<PathBuf> = None;
     let mut cards_cdb_path: Option<PathBuf> = None;
     let mut cards_json_path: Option<PathBuf> = None;
     let mut art_dir: Option<PathBuf> = None;
+    let mut summary_json_path: Option<PathBuf> = None;
     let mut skip_art = false;
     let mut force_offline = false;
 
@@ -96,6 +205,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--art-dir" if i + 1 < args.len() => {
                 art_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--summary-json" if i + 1 < args.len() => {
+                summary_json_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--skip-art" => {
@@ -151,6 +264,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifest.chunk_count = 0;
         manifest.version = 7;
     }
+
+    let prev_card_count = manifest.card_count;
+    let prev_archetype_count = manifest.archetype_count;
 
     let archetypes =
         load_archetypes_from_sources(strings_conf_path.as_deref(), strings_delta_path.as_deref())?;
@@ -240,6 +356,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     manifest.archetype_count = index.archetypes().len();
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
 
+    let summary = build_sync_run_summary(
+        &index,
+        &manifest,
+        &diff,
+        prev_card_count,
+        prev_archetype_count,
+        pop_ranked_count,
+        index_bytes.len(),
+    );
+
+    if let Some(ref summary_path) = summary_json_path {
+        if let Some(parent) = summary_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(summary_path, serde_json::to_string_pretty(&summary)?)?;
+    }
+
     println!(
         "sync-assets complete: {} cards, {} archetypes, {} added, {} updated, {} pre-release migrated, {} release dates, {} popularity ranks, {} artworks packed into {} chunk(s). Wrote {} ({} bytes).",
         manifest.card_count,
@@ -255,7 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         index_bytes.len()
     );
 
-    Ok(())
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -673,5 +808,186 @@ mod tests {
             "missing cards.cdb/cards.json must error without falling back to demo cards",
         );
         assert!(missing_cards_err.to_string().contains("cards.cdb"));
+    }
+
+    #[test]
+    fn build_sync_run_summary_reports_added_updated_and_unchanged_runs() {
+        let mut manifest = AssetManifest {
+            version: 7,
+            card_count: 1,
+            archetype_count: 1,
+            ..Default::default()
+        };
+        let initial_card = CardData {
+            id: 46986414,
+            alias: 0,
+            conditional_alias: None,
+            name: "Dark Magician".to_string(),
+            card_type: CardType::MONSTER | CardType::NORMAL,
+            atk: 2500,
+            def: 2100,
+            level: 7,
+            race: Race::SPELLCASTER,
+            attribute: Attribute::DARK,
+            setcode: 0x10a2,
+            desc: "The ultimate wizard in terms of attack and defense.".to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let mut batch1 = vec![initial_card.clone()];
+        let _ = diff_and_migrate_cards(&mut batch1, &mut manifest);
+
+        // Simulate a weekly release with 1 brand-new card and 1 errata update
+        let mut updated_dm = initial_card.clone();
+        updated_dm.desc =
+            "The ultimate wizard in terms of attack and defense (errata).".to_string();
+        let new_card = CardData {
+            id: 101309001,
+            alias: 0,
+            conditional_alias: None,
+            name: "Dark Magician of Weekly Releases".to_string(),
+            card_type: CardType::MONSTER | CardType::EFFECT,
+            atk: 2500,
+            def: 2100,
+            level: 7,
+            race: Race::SPELLCASTER,
+            attribute: Attribute::DARK,
+            setcode: 0x10a2,
+            desc: "If this card is Special Summoned: You can draw 1 card.".to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let mut batch2 = vec![updated_dm, new_card];
+        let diff2 = diff_and_migrate_cards(&mut batch2, &mut manifest);
+        let index2 = CardIndex::from_cards_and_archetypes(
+            batch2,
+            vec![ArchetypeEntry {
+                setcode: 0x10a2,
+                name: "Dark Magician".to_string(),
+            }],
+        );
+        manifest.card_count = index2.cards().len();
+        manifest.archetype_count = index2.archetypes().len();
+
+        let summary = build_sync_run_summary(&index2, &manifest, &diff2, 1, 1, 2, 12345);
+        assert!(summary.has_card_changes);
+        assert_eq!(summary.prev_card_count, 1);
+        assert_eq!(summary.card_count, 2);
+        assert_eq!(summary.added_count, 1);
+        assert_eq!(summary.updated_count, 1);
+        assert_eq!(summary.added_cards[0].id, 101309001);
+        assert_eq!(
+            summary.added_cards[0].name,
+            "Dark Magician of Weekly Releases"
+        );
+        assert_eq!(summary.updated_cards[0].id, 46986414);
+
+        // Re-running with identical cards reports zero changes
+        let mut batch3: Vec<CardData> = index2.cards().to_vec();
+        let diff3 = diff_and_migrate_cards(&mut batch3, &mut manifest);
+        let unchanged = build_sync_run_summary(&index2, &manifest, &diff3, 2, 1, 2, 12345);
+        assert!(!unchanged.has_card_changes);
+        assert_eq!(unchanged.added_count, 0);
+        assert_eq!(unchanged.updated_count, 0);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_assets_cli_handles_new_card_release_and_writes_summary_json() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ygo_sync_assets_cli_release_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let cdb_path = tmp_dir.join("cards.cdb");
+        let strings_path = tmp_dir.join("strings.conf");
+        let strings_delta_path = tmp_dir.join("strings-delta.conf");
+        let out_dir = tmp_dir.join("out");
+        let summary_path = tmp_dir.join("sync-summary.json");
+
+        fs::write(
+            &strings_path,
+            "!setname 0x10a2 Dark Magician\n!setname 0x09fe Weekly Release\n",
+        )
+        .expect("write strings.conf");
+        fs::write(&strings_delta_path, "").expect("write empty strings-delta.conf");
+
+        {
+            let conn = rusqlite::Connection::open(&cdb_path).expect("create temp cdb");
+            conn.execute_batch(
+                "CREATE TABLE datas (id INTEGER PRIMARY KEY, ot INTEGER, alias INTEGER, setcode INTEGER, type INTEGER, atk INTEGER, def INTEGER, level INTEGER, race INTEGER, attribute INTEGER, category INTEGER);
+                 CREATE TABLE texts (id INTEGER PRIMARY KEY, name TEXT, desc TEXT);
+                 INSERT INTO datas VALUES (46986414, 3, 0, 4258, 17, 2500, 2100, 7, 2, 32, 0);
+                 INSERT INTO texts VALUES (46986414, 'Dark Magician', 'The ultimate wizard in terms of attack and defense.');",
+            )
+            .expect("seed initial cdb");
+        }
+
+        let cli_args = || -> Vec<String> {
+            vec![
+                "sync-assets".to_string(),
+                "--offline".to_string(),
+                "--cdb".to_string(),
+                cdb_path.to_str().unwrap().to_string(),
+                "--strings-conf".to_string(),
+                strings_path.to_str().unwrap().to_string(),
+                "--strings-delta".to_string(),
+                strings_delta_path.to_str().unwrap().to_string(),
+                "--output-dir".to_string(),
+                out_dir.to_str().unwrap().to_string(),
+                "--summary-json".to_string(),
+                summary_path.to_str().unwrap().to_string(),
+            ]
+        };
+
+        // Run 1: initial sync
+        let summary1 = run_sync_assets_args(&cli_args()).expect("sync-assets #1");
+        let persisted1: SyncRunSummary =
+            serde_json::from_str(&fs::read_to_string(&summary_path).expect("read summary #1"))
+                .expect("parse summary #1");
+        assert_eq!(summary1, persisted1);
+        assert_eq!(summary1.card_count, 1);
+        assert_eq!(summary1.added_count, 1);
+        assert!(summary1.has_card_changes);
+        assert!(out_dir.join("cards-index.bin").exists());
+        assert!(out_dir.join("manifest.json").exists());
+
+        // Run 2: inject a newly released 9-digit pre-release card + errata update on Dark Magician
+        {
+            let conn = rusqlite::Connection::open(&cdb_path).expect("reopen cdb");
+            conn.execute_batch(
+                "INSERT INTO datas VALUES (101399001, 1, 0, 2558, 33, 2100, 1800, 6, 2, 32, 0);
+                 INSERT INTO texts VALUES (101399001, 'Weekly Release Magician', 'If this card is Normal or Special Summoned: You can add 1 \"Dark Magician\" from your Deck to your hand. You can only use this effect of \"Weekly Release Magician\" once per turn.');
+                 UPDATE texts SET desc = 'The ultimate wizard in terms of attack and defense. (Updated)' WHERE id = 46986414;",
+            )
+            .expect("inject new cards");
+        }
+
+        let summary2 = run_sync_assets_args(&cli_args()).expect("sync-assets #2");
+        let persisted2: SyncRunSummary =
+            serde_json::from_str(&fs::read_to_string(&summary_path).expect("read summary #2"))
+                .expect("parse summary #2");
+        assert_eq!(summary2, persisted2);
+        assert!(summary2.has_card_changes);
+        assert_eq!(summary2.prev_card_count, 1);
+        assert_eq!(summary2.card_count, 2);
+        assert_eq!(summary2.added_count, 1);
+        assert_eq!(summary2.updated_count, 1);
+        assert_eq!(summary2.added_cards[0].id, 101399001);
+        assert_eq!(summary2.added_cards[0].name, "Weekly Release Magician");
+        assert_eq!(summary2.updated_cards[0].id, 46986414);
+
+        // Run 3: identical CDB must be idempotent (zero changes, byte-identical manifest.json)
+        let manifest_before = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        let summary3 = run_sync_assets_args(&cli_args()).expect("sync-assets #3");
+        assert!(!summary3.has_card_changes);
+        assert_eq!(summary3.added_count, 0);
+        assert_eq!(summary3.updated_count, 0);
+        let manifest_after = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        assert_eq!(manifest_before, manifest_after);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

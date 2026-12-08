@@ -3713,7 +3713,7 @@ pub mod query_tests {
         use std::cmp::Ordering;
         use std::sync::OnceLock;
         use ygo_psct_core::db::CardIndex;
-        use ygo_psct_core::fuzzy::PreparedQuery;
+        use ygo_psct_core::fuzzy::{MatchTier, PreparedQuery};
         use ygo_psct_core::query::{
             compare_sortable_cards, CardSearchFilter, CardSortField, CorpusCategoryFilter,
             SortDirection, SortableCard,
@@ -3759,19 +3759,13 @@ pub mod query_tests {
 
         let default_filter = CardSearchFilter::default();
 
-        // Key live-corpus top-1 expectations under default Popularity Desc
-        let expected_top1 = [
-            ("Rainbow", "Rainbow Bridge Bifrost"),
-            ("Ash", "Ash Blossom & Joyous Spring"),
-            ("Pot", "Pot of Prosperity"),
-            ("Mulcharmy", "Mulcharmy Fuwalos"),
-            ("Dominus", "Dominus Impulse"),
+        // Deterministic exact-name / unique-fuzzy top-1 expectations (immune to live popularity shifts)
+        let deterministic_top1 = [
             ("Dark Magician", "Dark Magician"),
-            ("sp", "S:P Little Knight"),
-            ("dmg", "Dark Magician Girl"),
+            ("Rainbow Bridge", "Rainbow Bridge"),
             ("barone de fluer", "Baronne de Fleur"),
         ];
-        for &(query, expected_name) in &expected_top1 {
+        for &(query, expected_name) in &deterministic_top1 {
             let (total, top) = idx.filter_cards(query, &default_filter, 5);
             assert!(total > 0, "query '{query}' returned 0 results");
             assert_eq!(
@@ -3783,18 +3777,105 @@ pub mod query_tests {
             );
         }
 
-        // "Rainbow Bridge" -> #1 Rainbow Bridge (ExactName), #2 Rainbow Bridge Bifrost (ExactTokens)
-        let (_, rb) = idx.filter_cards("Rainbow Bridge", &default_filter, 5);
-        assert_eq!(rb[0].name, "Rainbow Bridge");
-        assert_eq!(rb[1].name, "Rainbow Bridge Bifrost");
+        // Live-popularity tie-break queries: top[0] must strictly win (MatchTier, Popularity Desc)
+        // across all matches, and each iconic card must appear in the live corpus match set.
+        let popularity_ranked_queries = [
+            ("Rainbow", "Rainbow Bridge Bifrost"),
+            ("Ash", "Ash Blossom & Joyous Spring"),
+            ("Pot", "Pot of Prosperity"),
+            ("Mulcharmy", "Mulcharmy Fuwalos"),
+            ("Dominus", "Dominus Impulse"),
+            ("sp", "S:P Little Knight"),
+            ("dmg", "Dark Magician Girl"),
+        ];
+        for &(query, expected_member) in &popularity_ranked_queries {
+            let (total, all_hits) = idx.filter_cards(query, &default_filter, 500);
+            assert!(total > 0, "query '{query}' returned 0 results");
+            assert!(
+                all_hits.iter().any(|c| c.name == expected_member),
+                "query '{query}' missing iconic match '{expected_member}' in top {}",
+                all_hits.len()
+            );
+            let pq = PreparedQuery::new(query);
+            let best_tier = idx
+                .match_card_tier(all_hits[0].id, &all_hits[0].name, &pq)
+                .expect("top[0] must have a MatchTier");
+            let best_sortable = sortable_of(idx, all_hits[0]);
+            for other in all_hits.iter().skip(1) {
+                let other_tier = idx
+                    .match_card_tier(other.id, &other.name, &pq)
+                    .expect("hit must have a MatchTier");
+                assert!(
+                    best_tier <= other_tier,
+                    "query '{query}': top[0] '{}' ({best_tier:?}) ranked ahead of better tier '{}' ({other_tier:?})",
+                    all_hits[0].name,
+                    other.name
+                );
+                if best_tier == other_tier {
+                    assert_ne!(
+                        compare_sortable_cards(
+                            &best_sortable,
+                            &sortable_of(idx, other),
+                            CardSortField::Popularity,
+                            SortDirection::Desc,
+                        ),
+                        Ordering::Greater,
+                        "query '{query}': top[0] '{}' lost Popularity tie-break to '{}' in {best_tier:?}",
+                        all_hits[0].name,
+                        other.name
+                    );
+                }
+            }
+        }
 
-        // Spell-scoped "Rainbow" also ranks Rainbow Bridge Bifrost #1
+        // "Rainbow Bridge" -> #1 Rainbow Bridge (ExactName), #2 is highest-popularity ExactTokens card
+        let (_, rb) = idx.filter_cards("Rainbow Bridge", &default_filter, 20);
+        assert_eq!(rb[0].name, "Rainbow Bridge");
+        assert!(rb.len() >= 2);
+        let pq_rb = PreparedQuery::new("Rainbow Bridge");
+        assert_eq!(
+            idx.match_card_tier(rb[0].id, &rb[0].name, &pq_rb),
+            Some(MatchTier::ExactName)
+        );
+        assert_eq!(
+            idx.match_card_tier(rb[1].id, &rb[1].name, &pq_rb),
+            Some(MatchTier::ExactTokens)
+        );
+        assert!(
+            rb.iter().any(|c| c.name == "Rainbow Bridge Bifrost"),
+            "Rainbow Bridge Bifrost must appear in 'Rainbow Bridge' results"
+        );
+
+        // Spell-scoped "Rainbow" returns only Spells and preserves (MatchTier, Popularity Desc)
         let spell_filter = CardSearchFilter {
             category: CorpusCategoryFilter::Spell,
             ..Default::default()
         };
-        let (_, rb_spell) = idx.filter_cards("Rainbow", &spell_filter, 5);
-        assert_eq!(rb_spell[0].name, "Rainbow Bridge Bifrost");
+        let (rb_spell_total, rb_spell) = idx.filter_cards("Rainbow", &spell_filter, 200);
+        assert!(rb_spell_total > 0);
+        assert!(rb_spell.iter().all(|c| c.card_type.is_spell()));
+        assert!(rb_spell.iter().any(|c| c.name == "Rainbow Bridge Bifrost"));
+        let pq_rainbow_spell = PreparedQuery::new("Rainbow");
+        for w in rb_spell.windows(2) {
+            let ta = idx
+                .match_card_tier(w[0].id, &w[0].name, &pq_rainbow_spell)
+                .unwrap();
+            let tb = idx
+                .match_card_tier(w[1].id, &w[1].name, &pq_rainbow_spell)
+                .unwrap();
+            assert!(ta <= tb);
+            if ta == tb {
+                assert_ne!(
+                    compare_sortable_cards(
+                        &sortable_of(idx, w[0]),
+                        &sortable_of(idx, w[1]),
+                        CardSortField::Popularity,
+                        SortDirection::Desc,
+                    ),
+                    Ordering::Greater
+                );
+            }
+        }
 
         // Default, explicit Popularity, and post-reset_facets() produce identical results on "Rainbow"
         let mut explicit_pop = CardSearchFilter::default();

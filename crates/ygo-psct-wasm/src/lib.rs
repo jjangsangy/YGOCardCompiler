@@ -3822,7 +3822,18 @@ mod tests {
                     .any(|&(name, _)| name == "Dark Magician"));
                 assert!(all_arch_opts.iter().any(|&(name, _)| name == "Zoodiac"));
 
-                // When Category: Monsters is active, Abyss Script count reflects only Monster matches (7, not 17)
+                // When Category: Monsters is active, Abyss Script count reflects only Monster matches (strictly fewer than total Abyss Script cards)
+                let abyss_script_all = full_index.cards_in_archetype("Abyss Script");
+                let expected_abyss_script_monsters = abyss_script_all
+                    .iter()
+                    .filter(|c| c.card_type.is_monster())
+                    .count();
+                assert!(
+                    expected_abyss_script_monsters >= 7
+                        && expected_abyss_script_monsters < abyss_script_all.len(),
+                    "Expected >= 7 Abyss Script monster support cards and fewer than total {} cards, got {expected_abyss_script_monsters}",
+                    abyss_script_all.len()
+                );
                 let mut monster_only_filter = CardSearchFilter::default();
                 monster_only_filter.sanitize_for_category(CorpusCategoryFilter::Monster);
                 let (_, monster_arch_opts) =
@@ -3836,31 +3847,65 @@ mod tests {
                 let abyss_script_monster_cnt = monster_arch_opts
                     .iter()
                     .find_map(|&(name, cnt)| (name == "Abyss Script").then_some(cnt));
-                assert_eq!(abyss_script_monster_cnt, Some(7));
+                assert_eq!(
+                    abyss_script_monster_cnt,
+                    Some(expected_abyss_script_monsters)
+                );
 
-                // When Category: Traps is active, monster-only Superheavy Samurai has 0 matches and is excluded
+                // When Category: Traps is active, an archetype with 0 traps (e.g. Superheavy Samurai) is excluded
+                // and sanitize_filter resets Category: Traps -> All when Dark Magician Girl is removed.
+                let zero_trap_arch = if !full_index
+                    .cards_in_archetype("Superheavy Samurai")
+                    .iter()
+                    .any(|c| c.card_type.is_trap())
+                {
+                    "Superheavy Samurai".to_string()
+                } else {
+                    all_arch_opts
+                        .iter()
+                        .find_map(|&(name, cnt)| {
+                            (cnt >= 10
+                                && !full_index
+                                    .cards_in_archetype(name)
+                                    .iter()
+                                    .any(|c| c.card_type.is_trap()))
+                            .then(|| name.to_string())
+                        })
+                        .expect(
+                            "corpus must contain at least one trap-free archetype with >= 10 cards",
+                        )
+                };
+                let expected_zero_trap_cnt = full_index.cards_in_archetype(&zero_trap_arch).len();
+                assert!(expected_zero_trap_cnt >= 10);
+                if zero_trap_arch == "Superheavy Samurai" {
+                    assert!(
+                        expected_zero_trap_cnt >= 47,
+                        "Expected >= 47 Superheavy Samurai cards, got {expected_zero_trap_cnt}"
+                    );
+                }
+
                 let mut trap_only_filter = CardSearchFilter::default();
                 trap_only_filter.sanitize_for_category(CorpusCategoryFilter::Trap);
                 let (_, trap_arch_opts) =
                     crate::components::filter_panel::match_archetype_options_in_context(
                         full_index,
                         None,
-                        "Superheavy Samurai",
+                        &zero_trap_arch,
                         &trap_only_filter,
                         50,
                     );
                 assert!(
                     !trap_arch_opts
                         .iter()
-                        .any(|&(name, _)| name == "Superheavy Samurai"),
-                    "Monster-only Superheavy Samurai must be excluded when Category: Traps is active"
+                        .any(|&(name, _)| name == zero_trap_arch),
+                    "Trap-free archetype '{zero_trap_arch}' must be excluded when Category: Traps is active"
                 );
 
-                // Scoped PoolCapabilities hides Traps for Superheavy Samurai and Abyss Script,
-                // and sanitizes incompatible Category: Traps when Dark Magician Girl is removed
+                // Scoped PoolCapabilities hides Traps for zero-trap archetypes and sanitizes
+                // incompatible Category: Traps when Dark Magician Girl is removed
                 let mut dmg_shs = CardSearchFilter::default();
                 dmg_shs.add_archetype("Dark Magician Girl");
-                dmg_shs.add_archetype("Superheavy Samurai");
+                dmg_shs.add_archetype(&zero_trap_arch);
                 dmg_shs.sanitize_for_category(CorpusCategoryFilter::Trap);
                 let union_caps =
                     crate::components::filter_panel::PoolCapabilities::for_filter_context(
@@ -3871,8 +3916,8 @@ mod tests {
                     );
                 assert!(union_caps.has_traps);
 
-                // Removing Dark Magician Girl leaves only Superheavy Samurai (which has 0 traps),
-                // so sanitize_filter resets Category: Traps to All and yields 43 cards instead of 0
+                // Removing Dark Magician Girl leaves only the trap-free archetype,
+                // so sanitize_filter resets Category: Traps to All and yields all its cards instead of 0
                 dmg_shs.remove_archetype("Dark Magician Girl");
                 let shs_caps =
                     crate::components::filter_panel::PoolCapabilities::for_filter_context(
@@ -3885,8 +3930,8 @@ mod tests {
                 assert!(!shs_caps.supports_category(CorpusCategoryFilter::Trap));
                 shs_caps.sanitize_filter(&mut dmg_shs, Some(full_index), None);
                 assert_eq!(dmg_shs.category, CorpusCategoryFilter::All);
-                let (shs_cnt, _) = full_index.filter_cards("", &dmg_shs, 100);
-                assert_eq!(shs_cnt, 47);
+                let (shs_cnt, _) = full_index.filter_cards("", &dmg_shs, usize::MAX);
+                assert_eq!(shs_cnt, expected_zero_trap_cnt);
             }
         }
     }

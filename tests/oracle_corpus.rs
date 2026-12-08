@@ -13351,7 +13351,11 @@ mod tests {
         let scripts_root = default_lua_scripts_dir();
         if scripts_root.join("official").exists() {
             let modern_report = cached_modern_lua_zone_report();
-            assert_eq!(modern_report.total_evaluated_cards, 10_018);
+            assert!(
+                modern_report.total_evaluated_cards >= 10_018,
+                "Expected >= 10,018 evaluated ModernPsct cards, got {}",
+                modern_report.total_evaluated_cards
+            );
             modern_report.assert_all_watermarks();
             let mut regressed_report = modern_report.clone();
             regressed_report.exact_dim_matches[0] -= 1;

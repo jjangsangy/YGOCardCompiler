@@ -14,15 +14,39 @@ const POPULARITY_SIDECAR_CACHE_KEY = "popularity-sidecar-v3";
 /** Expected little-endian `u32` header version at byte offset 0 of `cards-index.bin`. */
 export const EXPECTED_INDEX_SNAPSHOT_VERSION = 3;
 
+/** 24-hour TTL (86,400,000 ms) for client-side card index freshness checks in IndexedDB. */
+export const INDEX_TTL_MS = 86_400_000;
+
 /** 24-hour TTL (86,400,000 ms) for client-side popularity caches in IndexedDB. */
 export const POPULARITY_TTL_MS = 86_400_000;
 
 export type { FetchPriority, StreamProgress };
 
+export interface IndexCacheRecord {
+  cachedAtMs: number;
+  buffer: ArrayBuffer;
+  etag?: string;
+  lastModified?: string;
+}
+
+export interface IndexBlobStore {
+  get<T>(key: string): Promise<T | undefined>;
+  put<T>(key: string, val: T): Promise<void>;
+  prune(): Promise<void>;
+}
+
 export interface LoadIndexOptions {
   forceRefresh?: boolean;
   priority?: FetchPriority;
   onProgress?: (progress: StreamProgress) => void;
+  /** Optional overrides for deterministic testing. */
+  nowMs?: number;
+  ttlMs?: number;
+  store?: IndexBlobStore | null;
+  fetchImpl?: (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ) => Promise<Response>;
 }
 
 export interface IndexLoadTelemetry {
@@ -74,10 +98,90 @@ function isValidIndexBuffer(
 }
 
 /**
+ * Normalizes both legacy raw `ArrayBuffer` IDB entries (cached before TTL support,
+ * assigned `cachedAtMs = 0` so returning visitors immediately revalidate once) and
+ * structured `IndexCacheRecord` entries.
+ */
+export function parseIndexCacheEntry(
+  raw: unknown,
+): IndexCacheRecord | undefined {
+  if (raw instanceof ArrayBuffer) {
+    return isValidIndexBuffer(raw) ? { cachedAtMs: 0, buffer: raw } : undefined;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Partial<IndexCacheRecord>;
+    if (
+      typeof rec.cachedAtMs === "number" &&
+      Number.isFinite(rec.cachedAtMs) &&
+      isValidIndexBuffer(rec.buffer)
+    ) {
+      return {
+        cachedAtMs: rec.cachedAtMs,
+        buffer: rec.buffer,
+        etag: typeof rec.etag === "string" && rec.etag ? rec.etag : undefined,
+        lastModified:
+          typeof rec.lastModified === "string" && rec.lastModified
+            ? rec.lastModified
+            : undefined,
+      };
+    }
+  }
+  return undefined;
+}
+
+export function isIndexCacheEntryFresh(
+  entry: IndexCacheRecord,
+  nowMs: number,
+  ttlMs: number = INDEX_TTL_MS,
+): boolean {
+  return entry.cachedAtMs > 0 && nowMs - entry.cachedAtMs < ttlMs;
+}
+
+export function buildConditionalIndexHeaders(
+  entry: IndexCacheRecord | undefined,
+): Record<string, string> | undefined {
+  if (!entry) {
+    return undefined;
+  }
+  const headers: Record<string, string> = {};
+  if (entry.etag) {
+    headers["If-None-Match"] = entry.etag;
+  } else if (entry.lastModified) {
+    headers["If-Modified-Since"] = entry.lastModified;
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
+function createIdbBlobStore(db: IDBDatabase): IndexBlobStore {
+  return {
+    get: <T>(key: string) => idbGet<T>(db, key),
+    put: <T>(key: string, val: T) => idbPut<T>(db, key, val),
+    prune: () => pruneStaleIndexKeys(db),
+  };
+}
+
+function makeIndexRecordFromResponse(
+  buf: ArrayBuffer,
+  resp: Response,
+  nowMs: number,
+): IndexCacheRecord {
+  const etag = resp.headers.get("etag") ?? undefined;
+  const lastModified = resp.headers.get("last-modified") ?? undefined;
+  return {
+    cachedAtMs: nowMs,
+    buffer: buf,
+    ...(etag ? { etag } : {}),
+    ...(lastModified ? { lastModified } : {}),
+  };
+}
+
+/**
  * Fetches or retrieves `cards-index.bin` from IndexedDB (`ygo-psct-index-db`)
  * without blocking on `manifest.json`, streaming response bytes with progress
- * reporting, validating the 4-byte binary schema version header, and throwing
- * an explicit error on failure rather than degrading silently.
+ * reporting, validating the 4-byte binary schema version header, and revalidating
+ * after 24 hours via conditional HTTP (`If-None-Match` / `If-Modified-Since`) so
+ * returning visitors automatically receive weekly card releases while keeping
+ * offline fallback intact.
  */
 export async function loadIndexBinWithCache(
   options: boolean | LoadIndexOptions = false,
@@ -87,81 +191,161 @@ export async function loadIndexBinWithCache(
   const forceRefresh = Boolean(opts.forceRefresh);
   const priority = opts.priority;
   const onProgress = opts.onProgress;
+  const nowMs = opts.nowMs ?? Date.now();
+  const ttlMs = opts.ttlMs ?? INDEX_TTL_MS;
+  const fetchFn = opts.fetchImpl ?? fetch;
 
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openIndexIdb();
-  } catch {
-    db = null;
+  let store: IndexBlobStore | null = null;
+  if (opts.store !== undefined) {
+    store = opts.store;
+  } else {
+    try {
+      const db = await openIndexIdb();
+      store = createIdbBlobStore(db);
+    } catch {
+      store = null;
+    }
   }
 
-  if (!forceRefresh && db) {
+  let staleEntry: IndexCacheRecord | undefined;
+  if (!forceRefresh && store) {
     try {
-      const cached = await idbGet<ArrayBuffer>(db, INDEX_CACHE_KEY);
-      if (isValidIndexBuffer(cached)) {
-        void pruneStaleIndexKeys(db).catch(() => {});
-        onProgress?.({
-          loadedBytes: cached.byteLength,
-          totalBytes: cached.byteLength,
-          ratio: 1,
-          source: "idb-hit",
-          isEstimated: false,
-        });
-        return {
-          bytes: new Uint8Array(cached),
-          source: "idb-hit",
-          byteLength: cached.byteLength,
-        };
+      const raw = await store.get<unknown>(INDEX_CACHE_KEY);
+      const cached = parseIndexCacheEntry(raw);
+      if (cached) {
+        if (isIndexCacheEntryFresh(cached, nowMs, ttlMs)) {
+          void store.prune().catch(() => {});
+          onProgress?.({
+            loadedBytes: cached.buffer.byteLength,
+            totalBytes: cached.buffer.byteLength,
+            ratio: 1,
+            source: "idb-hit",
+            isEstimated: false,
+          });
+          return {
+            bytes: new Uint8Array(cached.buffer),
+            source: "idb-hit",
+            byteLength: cached.buffer.byteLength,
+          };
+        }
+        staleEntry = cached;
       }
     } catch {
       // Fall through to network fetch if IDB read fails
     }
   }
 
-  const resp = await fetch(
-    "/data/cards-index.bin",
-    fetchInitWithPriority(
-      { cache: forceRefresh ? "no-cache" : "default" },
-      priority,
-    ),
-  );
+  const returnStaleFallback = (entry: IndexCacheRecord): IndexLoadTelemetry => {
+    onProgress?.({
+      loadedBytes: entry.buffer.byteLength,
+      totalBytes: entry.buffer.byteLength,
+      ratio: 1,
+      source: "idb-hit",
+      isEstimated: false,
+    });
+    return {
+      bytes: new Uint8Array(entry.buffer),
+      source: "idb-hit",
+      byteLength: entry.buffer.byteLength,
+    };
+  };
+
+  const conditionalHeaders = forceRefresh
+    ? undefined
+    : buildConditionalIndexHeaders(staleEntry);
+  const requestCacheMode: RequestCache =
+    forceRefresh || staleEntry ? "no-cache" : "default";
+
+  let resp: Response;
+  try {
+    resp = await fetchFn(
+      "/data/cards-index.bin",
+      fetchInitWithPriority(
+        {
+          cache: requestCacheMode,
+          ...(conditionalHeaders ? { headers: conditionalHeaders } : {}),
+        },
+        priority,
+      ),
+    );
+  } catch (err) {
+    if (staleEntry) {
+      return returnStaleFallback(staleEntry);
+    }
+    throw err;
+  }
+
+  if (resp.status === 304 && staleEntry) {
+    const refreshedRecord: IndexCacheRecord = {
+      cachedAtMs: nowMs,
+      buffer: staleEntry.buffer,
+      etag: resp.headers.get("etag") ?? staleEntry.etag,
+      lastModified:
+        resp.headers.get("last-modified") ?? staleEntry.lastModified,
+    };
+    if (store) {
+      void store.put(INDEX_CACHE_KEY, refreshedRecord).catch(() => {});
+      void store.prune().catch(() => {});
+    }
+    return returnStaleFallback(refreshedRecord);
+  }
+
   if (!resp.ok) {
+    if (staleEntry) {
+      return returnStaleFallback(staleEntry);
+    }
     throw new Error(`Failed to fetch cards-index.bin (HTTP ${resp.status})`);
   }
 
-  let buf = await maybeDecompressGzip(
-    await readResponseBytesWithProgress(
-      resp,
-      FALLBACK_INDEX_RAW_BYTES,
-      onProgress,
-    ),
-  );
-  if (!isValidIndexBuffer(buf) && !forceRefresh) {
-    const retryResp = await fetch(
-      "/data/cards-index.bin",
-      fetchInitWithPriority({ cache: "no-cache" }, priority),
-    );
-    if (!retryResp.ok) {
-      throw new Error(
-        `Failed to refresh cards-index.bin (HTTP ${retryResp.status})`,
-      );
-    }
+  let activeResp = resp;
+  let buf: ArrayBuffer;
+  try {
     buf = await maybeDecompressGzip(
       await readResponseBytesWithProgress(
-        retryResp,
+        activeResp,
         FALLBACK_INDEX_RAW_BYTES,
         onProgress,
       ),
     );
+    if (!isValidIndexBuffer(buf) && !forceRefresh) {
+      const retryResp = await fetchFn(
+        "/data/cards-index.bin",
+        fetchInitWithPriority({ cache: "no-cache" }, priority),
+      );
+      if (!retryResp.ok) {
+        throw new Error(
+          `Failed to refresh cards-index.bin (HTTP ${retryResp.status})`,
+        );
+      }
+      activeResp = retryResp;
+      buf = await maybeDecompressGzip(
+        await readResponseBytesWithProgress(
+          retryResp,
+          FALLBACK_INDEX_RAW_BYTES,
+          onProgress,
+        ),
+      );
+    }
+  } catch (err) {
+    if (staleEntry) {
+      return returnStaleFallback(staleEntry);
+    }
+    throw err;
   }
+
   if (!isValidIndexBuffer(buf)) {
+    if (staleEntry) {
+      return returnStaleFallback(staleEntry);
+    }
     throw new Error(
       `Invalid cards-index.bin header (expected snapshot v${EXPECTED_INDEX_SNAPSHOT_VERSION})`,
     );
   }
-  if (db) {
-    void idbPut(db, INDEX_CACHE_KEY, buf).catch(() => {});
-    void pruneStaleIndexKeys(db).catch(() => {});
+
+  if (store) {
+    const record = makeIndexRecordFromResponse(buf, activeResp, nowMs);
+    void store.put(INDEX_CACHE_KEY, record).catch(() => {});
+    void store.prune().catch(() => {});
   }
   return {
     bytes: new Uint8Array(buf),

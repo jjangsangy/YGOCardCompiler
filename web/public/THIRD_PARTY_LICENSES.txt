@@ -23,6 +23,15 @@ YGOCardCompiler is licensed under the GNU Affero General Public License v3.0
   Scope: Archetype/string tables ingested into cards-index.bin and Lua test excerpts.
 
 -------------------------------------------------------------------------------
+1B. FRONTEND RUNTIME JAVASCRIPT DEPENDENCIES — MIT LICENSE
+-------------------------------------------------------------------------------
+
+- fzstd (https://github.com/101arrowz/fzstd)
+  Copyright (c) 2020 Arjun Barrett
+  License: MIT (see MIT License Text below)
+  Scope: Client-side Zstandard decompression for .wasm.zst and cards-index.bin.zst.
+
+-------------------------------------------------------------------------------
 2. COMPILED WEBASSEMBLY RUST DEPENDENCIES — MIT LICENSE (76 crates)
 -------------------------------------------------------------------------------
 

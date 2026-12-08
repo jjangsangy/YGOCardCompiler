@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
 import {
   buildConditionalIndexHeaders,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
@@ -259,5 +260,73 @@ describe("cards-index.bin client freshness & weekly update pickup", () => {
     assert.equal(seenHeaders?.get("if-none-match"), null);
     assert.equal(res.source, "network-stored");
     assert.equal(res.bytes[4], 0x82);
+  });
+
+  it("fetches /data/cards-index.bin.zst and transparently decompresses Zstd payloads", async () => {
+    const store = new MemoryBlobStore();
+    const rawBuf = makeValidIndexBuffer(0x91, 4096);
+    const zstBuf = zlib.zstdCompressSync(new Uint8Array(rawBuf), {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: 19,
+        [zlib.constants.ZSTD_c_windowLog]: 23,
+      },
+    });
+    const requestedUrls: string[] = [];
+
+    const res = await loadIndexBinWithCache({
+      store,
+      nowMs: 1_700_000_000_000,
+      fetchImpl: async (url) => {
+        requestedUrls.push(String(url));
+        return new Response(new Uint8Array(zstBuf), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/zstd",
+            ETag: '"zst-week-1"',
+          },
+        });
+      },
+    });
+
+    assert.deepEqual(requestedUrls, ["/data/cards-index.bin.zst"]);
+    assert.equal(res.source, "network-stored");
+    assert.equal(res.byteLength, 4096);
+    assert.equal(res.bytes[4], 0x91);
+
+    await Promise.resolve();
+    const persisted = (await store.get<IndexCacheRecord>(
+      "cards-index-r13-v3",
+    )) as IndexCacheRecord;
+    assert.equal(persisted.etag, '"zst-week-1"');
+    assert.equal(persisted.buffer.byteLength, 4096);
+  });
+
+  it("falls back to /data/cards-index.bin when /data/cards-index.bin.zst returns 404", async () => {
+    const store = new MemoryBlobStore();
+    const rawBuf = makeValidIndexBuffer(0x92, 2048);
+    const requestedUrls: string[] = [];
+
+    const res = await loadIndexBinWithCache({
+      store,
+      nowMs: 1_700_000_000_000,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        requestedUrls.push(u);
+        if (u.endsWith(".zst")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response(rawBuf, {
+          status: 200,
+          headers: { ETag: '"raw-fallback"' },
+        });
+      },
+    });
+
+    assert.deepEqual(requestedUrls, [
+      "/data/cards-index.bin.zst",
+      "/data/cards-index.bin",
+    ]);
+    assert.equal(res.source, "network-stored");
+    assert.equal(res.bytes[4], 0x92);
   });
 });

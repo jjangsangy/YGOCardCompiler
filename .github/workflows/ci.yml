@@ -129,7 +129,9 @@ jobs:
           test -s web/dist/robots.txt
           test -s web/dist/sitemap.xml
           test -s web/dist/data/cards-index.bin
+          test -s web/dist/data/cards-index.bin.zst
           test -s web/dist/data/popularity.bin
+          find web/dist/assets -maxdepth 1 -name 'ygo_psct_wasm_bg*.zst' -size +0c | grep -q .
 
       - name: Run frontend test suite
         run: bun test web/tests/

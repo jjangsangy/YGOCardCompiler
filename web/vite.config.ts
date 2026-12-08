@@ -8,48 +8,44 @@ const CANONICAL_DATA_DIR = path.resolve(__dirname, "public/data");
 const PKG_WASM_PATH = path.resolve(__dirname, "src/pkg/ygo_psct_wasm_bg.wasm");
 const DIST_DIR = path.resolve(__dirname, "dist");
 const fileBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
-const brotliBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
+const zstdBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
 const gzipBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
 
-function compressBrotliQuality11(raw: Buffer): Buffer {
-  return zlib.brotliCompressSync(raw, {
+function compressZstdLevel19(raw: Buffer): Buffer {
+  return zlib.zstdCompressSync(raw, {
     params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
+      [zlib.constants.ZSTD_c_compressionLevel]: 19,
+      [zlib.constants.ZSTD_c_windowLog]: 23,
     },
   });
 }
 
-function getCachedBrotliBuffer(
-  filePath: string,
-  persistSidecar = false,
-): Buffer {
+function getCachedZstdBuffer(filePath: string, persistSidecar = false): Buffer {
   const stat = fs.statSync(filePath);
-  const cached = brotliBufferCache.get(filePath);
+  const cached = zstdBufferCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs) {
     return cached.buf;
   }
-  const candidateBrPaths: Array<{ brPath: string; siblingRawPath?: string }> = [
-    { brPath: `${filePath}.br` },
-  ];
+  const candidateZstPaths: Array<{ zstPath: string; siblingRawPath?: string }> =
+    [{ zstPath: `${filePath}.zst` }];
   if (filePath.startsWith(CANONICAL_DATA_DIR + path.sep)) {
     const rel = path.relative(CANONICAL_DATA_DIR, filePath);
     const distRawPath = path.resolve(DIST_DIR, "data", rel);
-    candidateBrPaths.push({
-      brPath: `${distRawPath}.br`,
+    candidateZstPaths.push({
+      zstPath: `${distRawPath}.zst`,
       siblingRawPath: distRawPath,
     });
   }
-  for (const { brPath, siblingRawPath } of candidateBrPaths) {
-    if (fs.existsSync(brPath)) {
-      const brStat = fs.statSync(brPath);
-      if (brStat.mtimeMs >= stat.mtimeMs && brStat.size > 0) {
+  for (const { zstPath, siblingRawPath } of candidateZstPaths) {
+    if (fs.existsSync(zstPath)) {
+      const zstStat = fs.statSync(zstPath);
+      if (zstStat.mtimeMs >= stat.mtimeMs && zstStat.size > 0) {
         if (siblingRawPath) {
           if (!fs.existsSync(siblingRawPath)) {
             continue;
           }
           const siblingStat = fs.statSync(siblingRawPath);
-          if (brStat.mtimeMs < siblingStat.mtimeMs) {
+          if (zstStat.mtimeMs < siblingStat.mtimeMs) {
             continue;
           }
           if (siblingStat.size !== stat.size) {
@@ -61,23 +57,23 @@ function getCachedBrotliBuffer(
             continue;
           }
         }
-        const brBuf = fs.readFileSync(brPath);
-        brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
-        return brBuf;
+        const zstBuf = fs.readFileSync(zstPath);
+        zstdBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: zstBuf });
+        return zstBuf;
       }
     }
   }
   const raw = getCachedFileBuffer(filePath);
-  const brBuf = compressBrotliQuality11(raw);
+  const zstBuf = compressZstdLevel19(raw);
   if (persistSidecar) {
-    fs.writeFileSync(`${filePath}.br`, brBuf);
+    fs.writeFileSync(`${filePath}.zst`, zstBuf);
   }
-  brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
-  return brBuf;
+  zstdBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: zstBuf });
+  return zstBuf;
 }
 
-function ensureBrotliSidecar(filePath: string): Buffer {
-  return getCachedBrotliBuffer(filePath, true);
+function ensureZstdSidecar(filePath: string): Buffer {
+  return getCachedZstdBuffer(filePath, true);
 }
 
 function getCachedGzipBuffer(filePath: string): Buffer {
@@ -92,8 +88,15 @@ function getCachedGzipBuffer(filePath: string): Buffer {
   return gzBuf;
 }
 
-function resolveWasmFilePath(rawUrl: string): string | null {
-  if (!rawUrl.endsWith(".wasm") || rawUrl.includes("..")) {
+function isWasmZstUrl(rawUrl: string): boolean {
+  return /\.wasm(?:-[A-Za-z0-9_-]+)?\.zst$/.test(rawUrl);
+}
+
+function resolveWasmAssetPath(rawUrl: string): string | null {
+  if (
+    (!rawUrl.endsWith(".wasm") && !isWasmZstUrl(rawUrl)) ||
+    rawUrl.includes("..")
+  ) {
     return null;
   }
   const rel = rawUrl.replace(/^\/+/, "");
@@ -142,7 +145,7 @@ export function shouldBypassStaticWasmMiddleware(
   return VITE_MODULE_TRANSFORM_QUERY_KEYS.some((key) => params.has(key));
 }
 
-function handleBrotliWasmMiddleware(
+function handleStaticWasmMiddleware(
   req: IncomingMessage,
   res: ServerResponse,
   next: () => void,
@@ -157,41 +160,59 @@ function handleBrotliWasmMiddleware(
     return;
   }
   const rawUrl = req.url ? req.url.split("?")[0] : "";
-  if (!rawUrl.endsWith(".wasm")) {
+  const isZst = isWasmZstUrl(rawUrl);
+  const isWasm = rawUrl.endsWith(".wasm");
+  if (!isZst && !isWasm) {
     next();
     return;
   }
-  const wasmPath = resolveWasmFilePath(rawUrl);
+
+  if (isZst) {
+    const rawWasmUrl = rawUrl.endsWith(".wasm.zst")
+      ? rawUrl.slice(0, -".zst".length)
+      : null;
+    const rawWasmPath = rawWasmUrl ? resolveWasmAssetPath(rawWasmUrl) : null;
+    const zstPath = resolveWasmAssetPath(rawUrl);
+    let zstBuf: Buffer;
+    let rawByteLength: number | null = null;
+    if (rawWasmPath) {
+      rawByteLength = fs.statSync(rawWasmPath).size;
+      zstBuf = ensureZstdSidecar(rawWasmPath);
+    } else if (zstPath) {
+      zstBuf = getCachedFileBuffer(zstPath);
+    } else {
+      next();
+      return;
+    }
+
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/zstd");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    if (rawByteLength !== null) {
+      res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
+      res.setHeader("X-Raw-Content-Length", String(rawByteLength));
+    }
+    res.setHeader("Content-Length", String(zstBuf.byteLength));
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(zstBuf);
+    }
+    return;
+  }
+
+  const wasmPath = resolveWasmAssetPath(rawUrl);
   if (!wasmPath) {
     next();
     return;
   }
 
-  const acceptEncoding = String(req.headers["accept-encoding"] || "");
-  const supportsBrotli = /\bbr\b/i.test(acceptEncoding);
-  const rawByteLength = fs.statSync(wasmPath).size;
-
-  res.setHeader("Content-Type", "application/wasm");
-  res.setHeader("Vary", "Accept-Encoding");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
-  res.setHeader("X-Raw-Content-Length", String(rawByteLength));
-
-  if (supportsBrotli) {
-    const brBuf = ensureBrotliSidecar(wasmPath);
-    res.statusCode = 200;
-    res.setHeader("Content-Encoding", "br");
-    res.setHeader("Content-Length", String(brBuf.byteLength));
-    if (method === "HEAD") {
-      res.end();
-    } else {
-      res.end(brBuf);
-    }
-    return;
-  }
-
   const rawBuf = getCachedFileBuffer(wasmPath);
   res.statusCode = 200;
+  res.setHeader("Content-Type", "application/wasm");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
+  res.setHeader("X-Raw-Content-Length", String(rawBuf.byteLength));
   res.setHeader("Content-Length", String(rawBuf.byteLength));
   if (method === "HEAD") {
     res.end();
@@ -200,21 +221,10 @@ function handleBrotliWasmMiddleware(
   }
 }
 
-function precompressDirectoryBrotli(dirPath: string): void {
-  if (!fs.existsSync(dirPath)) {
-    return;
-  }
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      precompressDirectoryBrotli(fullPath);
-    } else if (
-      entry.isFile() &&
-      /\.(wasm|js|css|bin|json)$/i.test(entry.name) &&
-      !entry.name.endsWith(".br")
-    ) {
-      ensureBrotliSidecar(fullPath);
-    }
+function precompressDistZstdAssets(): void {
+  const distIndexPath = path.resolve(DIST_DIR, "data", "cards-index.bin");
+  if (fs.existsSync(distIndexPath) && fs.statSync(distIndexPath).isFile()) {
+    ensureZstdSidecar(distIndexPath);
   }
 }
 
@@ -257,6 +267,41 @@ function handleDataMiddleware(
   }
 
   const relPath = rawUrl.slice("/data/".length);
+  if (relPath.endsWith(".zst")) {
+    const baseRelPath = relPath.slice(0, -".zst".length);
+    const baseFilePath = resolveDataFilePath(baseRelPath);
+    if (!baseFilePath) {
+      next();
+      return;
+    }
+    const stat = fs.statSync(baseFilePath);
+    const zstBuf = getCachedZstdBuffer(baseFilePath, false);
+    const etag = `W/"${Math.trunc(stat.mtimeMs).toString(16)}-${zstBuf.byteLength.toString(16)}"`;
+    const lastModified = stat.mtime.toUTCString();
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
+    res.setHeader("Content-Type", "application/zstd");
+    res.setHeader("X-Raw-Content-Length", String(stat.size));
+    res.setHeader("ETag", etag);
+    res.setHeader("Last-Modified", lastModified);
+
+    if (req.headers["if-none-match"] === etag) {
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
+
+    res.statusCode = 200;
+    res.setHeader("Content-Length", String(zstBuf.byteLength));
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(zstBuf);
+    }
+    return;
+  }
+
   const filePath = resolveDataFilePath(relPath);
   if (!filePath) {
     next();
@@ -280,18 +325,6 @@ function handleDataMiddleware(
   if (isCompressible) {
     const acceptEncoding = String(req.headers["accept-encoding"] || "");
     res.setHeader("Vary", "Accept-Encoding");
-    if (/\bbr\b/i.test(acceptEncoding)) {
-      const brBuf = getCachedBrotliBuffer(filePath, false);
-      res.statusCode = 200;
-      res.setHeader("Content-Encoding", "br");
-      res.setHeader("Content-Length", String(brBuf.byteLength));
-      if (method === "HEAD") {
-        res.end();
-      } else {
-        res.end(brBuf);
-      }
-      return;
-    }
     if (/\bgzip\b/i.test(acceptEncoding)) {
       const gzBuf = getCachedGzipBuffer(filePath);
       res.statusCode = 200;
@@ -354,22 +387,22 @@ function ygoStaticDataPlugin(): Plugin {
     name: "ygo-static-data-plugin",
     buildStart() {
       if (fs.existsSync(PKG_WASM_PATH)) {
-        ensureBrotliSidecar(PKG_WASM_PATH);
+        ensureZstdSidecar(PKG_WASM_PATH);
       }
     },
     writeBundle() {
       if (fs.existsSync(PKG_WASM_PATH)) {
-        ensureBrotliSidecar(PKG_WASM_PATH);
+        ensureZstdSidecar(PKG_WASM_PATH);
       }
-      precompressDirectoryBrotli(DIST_DIR);
+      precompressDistZstdAssets();
     },
     configureServer(server) {
-      server.middlewares.use(handleBrotliWasmMiddleware);
+      server.middlewares.use(handleStaticWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },
     configurePreviewServer(server) {
-      server.middlewares.use(handleBrotliWasmMiddleware);
+      server.middlewares.use(handleStaticWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },
@@ -426,6 +459,7 @@ export default defineConfig({
   appType: "spa",
   base: "/",
   publicDir: "public",
+  assetsInclude: ["**/*.zst"],
   plugins: [ygoStaticDataPlugin(), inlineCriticalHomeCssPlugin()],
   server: {
     port: 8080,

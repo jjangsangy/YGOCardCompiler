@@ -1,10 +1,15 @@
+import { Decompress, decompress } from "fzstd";
+
 export type FetchPriority = "high" | "low" | "auto";
 
 /** Approximate uncompressed byte size of `ygo_psct_wasm_bg.wasm` used when headers omit raw size. */
-export const FALLBACK_WASM_RAW_BYTES = 2_450_000;
+export const FALLBACK_WASM_RAW_BYTES = 4_760_000;
 
 /** Approximate uncompressed byte size of `cards-index.bin` used when headers omit raw size. */
 export const FALLBACK_INDEX_RAW_BYTES = 5_600_000;
+
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd] as const;
+const MAX_ZSTD_FRAME_HEADER_BYTES = 18;
 
 export interface StreamProgress {
   loadedBytes: number;
@@ -137,8 +142,9 @@ export function computeCombinedBootProgress(
 }
 
 /**
- * Streams a `Response` body via `resp.body.getReader()` while reporting accurate
- * uncompressed progress without overshooting 100%.
+ * Streams a `Response` body via `resp.body.getReader()` while transparently
+ * decompressing Zstandard payloads (`0x28 0xB5 0x2F 0xFD`) and reporting
+ * accurate uncompressed progress without overshooting 100%.
  */
 export async function readResponseBytesWithProgress(
   resp: Response,
@@ -151,7 +157,7 @@ export async function readResponseBytesWithProgress(
   );
 
   if (!resp.body || typeof resp.body.getReader !== "function") {
-    const buf = await resp.arrayBuffer();
+    const buf = maybeDecompressZstd(await resp.arrayBuffer());
     onProgress?.({
       loadedBytes: buf.byteLength,
       totalBytes: Math.max(buf.byteLength, 1),
@@ -162,7 +168,13 @@ export async function readResponseBytesWithProgress(
     return buf;
   }
 
-  const reader = resp.body.getReader();
+  const decodedStream = createZstdAwareProgressStream(
+    resp.body,
+    totalBytes,
+    isEstimated,
+    onProgress,
+  );
+  const reader = decodedStream.getReader();
   const chunks: Uint8Array[] = [];
   let loadedBytes = 0;
 
@@ -175,14 +187,6 @@ export async function readResponseBytesWithProgress(
       if (value && value.byteLength > 0) {
         chunks.push(value);
         loadedBytes += value.byteLength;
-        const effectiveTotal = Math.max(totalBytes, loadedBytes);
-        onProgress?.({
-          loadedBytes,
-          totalBytes: effectiveTotal,
-          ratio: computeStreamRatio(loadedBytes, effectiveTotal, false),
-          source: "network",
-          isEstimated,
-        });
       }
     }
   } finally {
@@ -196,15 +200,279 @@ export async function readResponseBytesWithProgress(
     offset += chunk.byteLength;
   }
 
-  onProgress?.({
-    loadedBytes,
-    totalBytes: Math.max(loadedBytes, 1),
-    ratio: 1,
-    source: "network",
-    isEstimated: false,
-  });
-
   return out.buffer;
+}
+
+function concatChunks(chunks: Uint8Array[], totalLength: number): Uint8Array {
+  if (chunks.length === 1) {
+    return chunks[0];
+  }
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+function matchesZstdMagicPrefix(chunks: Uint8Array[]): boolean {
+  let checked = 0;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.byteLength && checked < 4; i += 1) {
+      if (chunk[i] !== ZSTD_MAGIC[checked]) {
+        return false;
+      }
+      checked += 1;
+    }
+    if (checked >= 4) {
+      return true;
+    }
+  }
+  return true;
+}
+
+export function hasValidZstdMagicHeader(
+  bytes: Uint8Array | ArrayBuffer,
+): boolean {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return (
+    view.byteLength >= 4 &&
+    view[0] === ZSTD_MAGIC[0] &&
+    view[1] === ZSTD_MAGIC[1] &&
+    view[2] === ZSTD_MAGIC[2] &&
+    view[3] === ZSTD_MAGIC[3]
+  );
+}
+
+/**
+ * Reads the uncompressed frame content size from a Zstandard frame header
+ * (RFC 8878 §3.1.1.1), returning `null` if not encoded or incomplete.
+ */
+export function parseZstdFrameContentSize(bytes: Uint8Array): number | null {
+  if (!hasValidZstdMagicHeader(bytes) || bytes.byteLength < 5) {
+    return null;
+  }
+  const fhd = bytes[4];
+  if ((fhd & 0x08) !== 0) {
+    return null;
+  }
+  const fcf = (fhd >> 6) & 0x03;
+  const singleSegment = (fhd >> 5) & 0x01;
+  const dictFlag = fhd & 0x03;
+  const dictBytes = dictFlag === 3 ? 4 : dictFlag;
+  const fcsBytes = fcf === 0 ? singleSegment : 1 << fcf;
+  if (fcsBytes === 0) {
+    return null;
+  }
+  const offset = 5 + (singleSegment ? 0 : 1) + dictBytes;
+  if (bytes.byteLength < offset + fcsBytes) {
+    return null;
+  }
+  if (fcsBytes === 1) {
+    const val = bytes[offset];
+    return val > 0 ? val : null;
+  }
+  if (fcsBytes === 2) {
+    return (bytes[offset] | (bytes[offset + 1] << 8)) + 256;
+  }
+  if (fcsBytes === 4) {
+    const val =
+      (bytes[offset] |
+        (bytes[offset + 1] << 8) |
+        (bytes[offset + 2] << 16) |
+        (bytes[offset + 3] << 24)) >>>
+      0;
+    return val > 0 ? val : null;
+  }
+  const lo =
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0;
+  const hi =
+    (bytes[offset + 4] |
+      (bytes[offset + 5] << 8) |
+      (bytes[offset + 6] << 16) |
+      (bytes[offset + 7] << 24)) >>>
+    0;
+  const total = lo + hi * 4_294_967_296;
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+/**
+ * Transparently decompresses a Zstandard-encoded `ArrayBuffer` via `fzstd`,
+ * returning non-Zstd buffers untouched.
+ */
+export function maybeDecompressZstd(bytes: ArrayBuffer): ArrayBuffer {
+  if (!hasValidZstdMagicHeader(bytes)) {
+    return bytes;
+  }
+  const out = decompress(new Uint8Array(bytes));
+  return out.byteOffset === 0 && out.byteLength === out.buffer.byteLength
+    ? (out.buffer as ArrayBuffer)
+    : out.slice().buffer;
+}
+
+/**
+ * Wraps a `ReadableStream<Uint8Array>` with monotonic byte progress reporting
+ * and transparent streaming Zstandard decompression when the stream begins
+ * with Zstd magic bytes (`0x28 0xB5 0x2F 0xFD`). Skips 0-byte chunks inside
+ * `pull()` so downstream consumers like `WebAssembly.compileStreaming` never stall.
+ */
+export function createZstdAwareProgressStream(
+  body: ReadableStream<Uint8Array>,
+  expectedTotalBytes: number,
+  isEstimated: boolean,
+  onProgress?: (progress: StreamProgress) => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let mode: "detecting" | "zstd" | "passthrough" = "detecting";
+  const headerChunks: Uint8Array[] = [];
+  let headerLen = 0;
+  let decompressor: Decompress | null = null;
+  const pendingOut: Uint8Array[] = [];
+  let pendingHead = 0;
+  let upstreamDone = false;
+  let loadedBytes = 0;
+  let totalBytes = expectedTotalBytes;
+  let estimated = isEstimated;
+
+  const enqueueChunk = (chunk: Uint8Array): void => {
+    if (chunk.byteLength > 0) {
+      pendingOut.push(chunk);
+    }
+  };
+
+  const drainOne = (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+  ): boolean => {
+    if (pendingHead >= pendingOut.length) {
+      return false;
+    }
+    const chunk = pendingOut[pendingHead];
+    pendingHead += 1;
+    if (pendingHead === pendingOut.length) {
+      pendingOut.length = 0;
+      pendingHead = 0;
+    }
+    loadedBytes += chunk.byteLength;
+    const effectiveTotal = Math.max(totalBytes, loadedBytes);
+    onProgress?.({
+      loadedBytes,
+      totalBytes: effectiveTotal,
+      ratio: computeStreamRatio(loadedBytes, effectiveTotal, false),
+      source: "network",
+      isEstimated: estimated,
+    });
+    controller.enqueue(chunk);
+    return true;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (drainOne(controller)) {
+          return;
+        }
+        while (!upstreamDone) {
+          const { done, value } = await reader.read();
+          if (done) {
+            upstreamDone = true;
+            if (mode === "detecting") {
+              if (headerLen > 0) {
+                const buf = concatChunks(headerChunks, headerLen);
+                headerChunks.length = 0;
+                headerLen = 0;
+                if (hasValidZstdMagicHeader(buf)) {
+                  const fcs = parseZstdFrameContentSize(buf);
+                  if (fcs !== null && fcs > 0) {
+                    totalBytes = fcs;
+                    estimated = false;
+                  }
+                  mode = "zstd";
+                  decompressor = new Decompress((outChunk) =>
+                    enqueueChunk(outChunk),
+                  );
+                  decompressor.push(buf, true);
+                } else {
+                  mode = "passthrough";
+                  enqueueChunk(buf);
+                }
+              } else {
+                mode = "passthrough";
+              }
+            } else if (mode === "zstd" && decompressor) {
+              decompressor.push(new Uint8Array(0), true);
+            }
+            if (drainOne(controller)) {
+              return;
+            }
+            break;
+          }
+          if (!value || value.byteLength === 0) {
+            continue;
+          }
+          if (mode === "detecting") {
+            headerChunks.push(value);
+            headerLen += value.byteLength;
+            if (!matchesZstdMagicPrefix(headerChunks)) {
+              mode = "passthrough";
+              for (const hc of headerChunks) {
+                enqueueChunk(hc);
+              }
+              headerChunks.length = 0;
+              headerLen = 0;
+              if (drainOne(controller)) {
+                return;
+              }
+            } else if (headerLen >= MAX_ZSTD_FRAME_HEADER_BYTES) {
+              const buf = concatChunks(headerChunks, headerLen);
+              headerChunks.length = 0;
+              headerLen = 0;
+              const fcs = parseZstdFrameContentSize(buf);
+              if (fcs !== null && fcs > 0) {
+                totalBytes = fcs;
+                estimated = false;
+              }
+              mode = "zstd";
+              decompressor = new Decompress((outChunk) =>
+                enqueueChunk(outChunk),
+              );
+              decompressor.push(buf, false);
+              if (drainOne(controller)) {
+                return;
+              }
+            }
+          } else if (mode === "zstd" && decompressor) {
+            decompressor.push(value, false);
+            if (drainOne(controller)) {
+              return;
+            }
+          } else {
+            enqueueChunk(value);
+            if (drainOne(controller)) {
+              return;
+            }
+          }
+        }
+        onProgress?.({
+          loadedBytes,
+          totalBytes: Math.max(loadedBytes, 1),
+          ratio: 1,
+          source: "network",
+          isEstimated: false,
+        });
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }
 
 /**
@@ -218,46 +486,12 @@ export function createProgressReadableStream(
   isEstimated: boolean,
   onProgress?: (progress: StreamProgress) => void,
 ): ReadableStream<Uint8Array> {
-  const reader = body.getReader();
-  let loadedBytes = 0;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) {
-            onProgress?.({
-              loadedBytes,
-              totalBytes: Math.max(loadedBytes, 1),
-              ratio: 1,
-              source: "network",
-              isEstimated: false,
-            });
-            controller.close();
-            return;
-          }
-          if (value && value.byteLength > 0) {
-            loadedBytes += value.byteLength;
-            const effectiveTotal = Math.max(expectedTotalBytes, loadedBytes);
-            onProgress?.({
-              loadedBytes,
-              totalBytes: effectiveTotal,
-              ratio: computeStreamRatio(loadedBytes, effectiveTotal, false),
-              source: "network",
-              isEstimated,
-            });
-            controller.enqueue(value);
-            return;
-          }
-        }
-      } catch (err) {
-        controller.error(err);
-      }
-    },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
-  });
+  return createZstdAwareProgressStream(
+    body,
+    expectedTotalBytes,
+    isEstimated,
+    onProgress,
+  );
 }
 
 export function hasValidWasmMagicHeader(bytes: ArrayBuffer): boolean {

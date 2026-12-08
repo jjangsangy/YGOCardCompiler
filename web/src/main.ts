@@ -16,7 +16,7 @@ import {
   type PopularityLoadTelemetry,
   type StreamProgress,
 } from "./index-idb-cache";
-import wasmUrl from "./pkg/ygo_psct_wasm_bg.wasm?url";
+import wasmUrl from "./pkg/ygo_psct_wasm_bg.wasm.zst?url";
 import {
   compileWasmWithFallback,
   computeCombinedBootProgress,

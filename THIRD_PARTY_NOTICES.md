@@ -24,9 +24,9 @@ YGOCardCompiler is licensed under the GNU Affero General Public License v3.0 (`A
   - Short Lua metadata excerpts from `CardScripts` (`c1784686.lua`, `c23020408.lua`) in `tests/oracle_corpus.rs`.
   - Archetype/string tables from `Distribution` (`strings.conf`) and `DeltaBagooska` (`strings-delta.conf`) ingested at build time to generate the deployed `cards-index.bin`.
 
-## 3. Compiled WebAssembly Dependencies
+## 3. Compiled WebAssembly & Frontend Runtime Dependencies
 
-The compiled WebAssembly bundle (`ygo-psct-wasm`) statically links third-party Rust crates licensed under MIT (including dual-licensed `MIT OR Apache-2.0` crates, for which MIT is elected) and `Unicode-3.0`. Full copyright and permission notices for the linked runtime crates are generated into [`web/public/THIRD_PARTY_LICENSES.txt`](./web/public/THIRD_PARTY_LICENSES.txt) via `bun run licenses:wasm` (in `web/`) and shipped alongside the web build.
+The compiled WebAssembly bundle (`ygo-psct-wasm`) statically links third-party Rust crates licensed under MIT (including dual-licensed `MIT OR Apache-2.0` crates, for which MIT is elected) and `Unicode-3.0`. The web loader also bundles `fzstd` (<https://github.com/101arrowz/fzstd>, Copyright (c) 2020 Arjun Barrett, MIT License) for client-side Zstandard decompression of the WASM binary and card index. Full copyright and permission notices are generated into [`web/public/THIRD_PARTY_LICENSES.txt`](./web/public/THIRD_PARTY_LICENSES.txt) via `bun run licenses:wasm` (in `web/`) and shipped alongside the web build.
 
 ## 4. Trademark Disclaimer
 

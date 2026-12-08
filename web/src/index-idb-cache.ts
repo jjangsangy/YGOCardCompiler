@@ -175,13 +175,17 @@ function makeIndexRecordFromResponse(
   };
 }
 
+const INDEX_ZST_URL = "/data/cards-index.bin.zst";
+const INDEX_RAW_URL = "/data/cards-index.bin";
+
 /**
- * Fetches or retrieves `cards-index.bin` from IndexedDB (`ygo-psct-index-db`)
- * without blocking on `manifest.json`, streaming response bytes with progress
- * reporting, validating the 4-byte binary schema version header, and revalidating
- * after 24 hours via conditional HTTP (`If-None-Match` / `If-Modified-Since`) so
- * returning visitors automatically receive weekly card releases while keeping
- * offline fallback intact.
+ * Fetches or retrieves `cards-index.bin` (preferring Zstandard-compressed
+ * `/data/cards-index.bin.zst` with automatic 404 fallback to `/data/cards-index.bin`)
+ * from IndexedDB (`ygo-psct-index-db`) without blocking on `manifest.json`,
+ * streaming response bytes with progress reporting, validating the 4-byte binary
+ * schema version header, and revalidating after 24 hours via conditional HTTP
+ * (`If-None-Match` / `If-Modified-Since`) so returning visitors automatically
+ * receive weekly card releases while keeping offline fallback intact.
  */
 export async function loadIndexBinWithCache(
   options: boolean | LoadIndexOptions = false,
@@ -256,10 +260,11 @@ export async function loadIndexBinWithCache(
   const requestCacheMode: RequestCache =
     forceRefresh || staleEntry ? "no-cache" : "default";
 
+  let activeUrl = INDEX_ZST_URL;
   let resp: Response;
   try {
     resp = await fetchFn(
-      "/data/cards-index.bin",
+      INDEX_ZST_URL,
       fetchInitWithPriority(
         {
           cache: requestCacheMode,
@@ -268,6 +273,19 @@ export async function loadIndexBinWithCache(
         priority,
       ),
     );
+    if (resp.status === 404) {
+      activeUrl = INDEX_RAW_URL;
+      resp = await fetchFn(
+        INDEX_RAW_URL,
+        fetchInitWithPriority(
+          {
+            cache: requestCacheMode,
+            ...(conditionalHeaders ? { headers: conditionalHeaders } : {}),
+          },
+          priority,
+        ),
+      );
+    }
   } catch (err) {
     if (staleEntry) {
       return returnStaleFallback(staleEntry);
@@ -309,7 +327,7 @@ export async function loadIndexBinWithCache(
     );
     if (!isValidIndexBuffer(buf) && !forceRefresh) {
       const retryResp = await fetchFn(
-        "/data/cards-index.bin",
+        activeUrl,
         fetchInitWithPriority({ cache: "no-cache" }, priority),
       );
       if (!retryResp.ok) {

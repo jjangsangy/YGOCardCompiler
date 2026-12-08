@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
 import {
   compileWasmWithFallback,
   computeCombinedBootProgress,
   computeStreamRatio,
   createProgressReadableStream,
+  createZstdAwareProgressStream,
   FALLBACK_INDEX_RAW_BYTES,
   FALLBACK_WASM_RAW_BYTES,
   hasValidWasmMagicHeader,
+  hasValidZstdMagicHeader,
+  maybeDecompressZstd,
+  parseZstdFrameContentSize,
   readResponseBytesWithProgress,
   resolveExpectedStreamTotalBytes,
   type StreamProgress,
@@ -330,15 +335,152 @@ describe("shouldBypassStaticWasmMiddleware", () => {
       false,
     );
     assert.equal(
+      shouldBypassStaticWasmMiddleware("/src/pkg/ygo_psct_wasm_bg.wasm.zst"),
+      false,
+    );
+    assert.equal(
       shouldBypassStaticWasmMiddleware("/assets/ygo_psct_wasm_bg-abc123.wasm"),
       false,
     );
     assert.equal(
       shouldBypassStaticWasmMiddleware(
-        "/assets/ygo_psct_wasm_bg-abc123.wasm?v=3",
+        "/assets/ygo_psct_wasm_bg.wasm-abc123.zst?v=3",
         "empty",
       ),
       false,
     );
+  });
+});
+
+describe("Zstandard streaming decompression and WASM loading", () => {
+  const MINIMAL_WASM = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  ]);
+
+  function compressZstd(raw: Uint8Array): Uint8Array<ArrayBuffer> {
+    const buf = zlib.zstdCompressSync(raw, {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: 19,
+        [zlib.constants.ZSTD_c_windowLog]: 23,
+      },
+    });
+    const out = new Uint8Array(buf.byteLength);
+    out.set(buf);
+    return out;
+  }
+
+  it("detects Zstd magic bytes and parses exact frame content size from header", () => {
+    const raw = new Uint8Array(200_000);
+    for (let i = 0; i < raw.length; i += 1) {
+      raw[i] = (i * 31) & 0xff;
+    }
+    const zst = compressZstd(raw);
+
+    assert.equal(hasValidZstdMagicHeader(zst), true);
+    assert.equal(hasValidZstdMagicHeader(MINIMAL_WASM), false);
+    assert.equal(parseZstdFrameContentSize(zst), raw.byteLength);
+    assert.equal(parseZstdFrameContentSize(MINIMAL_WASM), null);
+
+    const decoded = new Uint8Array(maybeDecompressZstd(zst.slice().buffer));
+    assert.equal(decoded.byteLength, raw.byteLength);
+    assert.equal(Buffer.compare(Buffer.from(decoded), Buffer.from(raw)), 0);
+  });
+
+  it("streams Zstd payloads split across tiny and odd chunk boundaries with exact progress", async () => {
+    const raw = new Uint8Array(300_000);
+    for (let i = 0; i < raw.length; i += 1) {
+      raw[i] = (i ^ (i >> 7)) & 0xff;
+    }
+    const zst = compressZstd(raw);
+
+    const splitSizes = [1, 2, 1, 3, 5, 7, 13, 1024, 4096];
+    const upstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let offset = 0;
+        let idx = 0;
+        while (offset < zst.byteLength) {
+          controller.enqueue(new Uint8Array(0));
+          const step = splitSizes[idx % splitSizes.length];
+          const end = Math.min(offset + step, zst.byteLength);
+          controller.enqueue(zst.subarray(offset, end));
+          offset = end;
+          idx += 1;
+        }
+        controller.close();
+      },
+    });
+
+    const events: StreamProgress[] = [];
+    const decodedStream = createZstdAwareProgressStream(
+      upstream,
+      999_999, // intentionally wrong fallback; Zstd header provides exact size
+      true,
+      (p) => events.push(p),
+    );
+    const out = new Uint8Array(await new Response(decodedStream).arrayBuffer());
+
+    assert.equal(out.byteLength, raw.byteLength);
+    assert.equal(Buffer.compare(Buffer.from(out), Buffer.from(raw)), 0);
+    assert.ok(events.length >= 2);
+    assert.equal(events[0].totalBytes, raw.byteLength);
+    assert.equal(events[0].isEstimated, false);
+    assert.equal(events.at(-1)?.ratio, 1);
+    assert.equal(events.at(-1)?.loadedBytes, raw.byteLength);
+  });
+
+  it("streams Zstd-compressed WASM into WebAssembly.compileStreaming and handles fallback compile", async () => {
+    const zstWasm = compressZstd(MINIMAL_WASM);
+    const fakeModule = { __zstdCompiled: true } as unknown as WebAssembly.Module;
+
+    let streamedBytes: Uint8Array | null = null;
+    const modStreamed = await compileWasmWithFallback(
+      async () =>
+        new Response(zstWasm, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/zstd",
+            "Content-Length": String(zstWasm.byteLength),
+          },
+        }),
+      undefined,
+      {
+        async compileStreaming(source) {
+          const resp = await source;
+          assert.equal(resp.headers.get("Content-Type"), "application/wasm");
+          streamedBytes = new Uint8Array(await resp.arrayBuffer());
+          return fakeModule;
+        },
+        async compile() {
+          throw new Error("Should not fall back when compileStreaming succeeds");
+        },
+      },
+    );
+
+    assert.equal(modStreamed, fakeModule);
+    assert.deepEqual(Array.from(streamedBytes ?? []), Array.from(MINIMAL_WASM));
+
+    let compiledBytes: Uint8Array | null = null;
+    const modFallback = await compileWasmWithFallback(
+      async () =>
+        new Response(zstWasm, {
+          status: 200,
+          headers: { "Content-Type": "application/zstd" },
+        }),
+      undefined,
+      {
+        async compileStreaming() {
+          throw new TypeError("Simulated compileStreaming failure");
+        },
+        async compile(bytes) {
+          compiledBytes = new Uint8Array(
+            bytes instanceof ArrayBuffer ? bytes : bytes.buffer,
+          );
+          return fakeModule;
+        },
+      },
+    );
+
+    assert.equal(modFallback, fakeModule);
+    assert.deepEqual(Array.from(compiledBytes ?? []), Array.from(MINIMAL_WASM));
   });
 });

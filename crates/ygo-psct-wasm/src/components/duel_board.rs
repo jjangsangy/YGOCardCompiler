@@ -29386,9 +29386,33 @@ mod tests {
         }
         assert_eq!(
             find_rule_prop(&rules, None, ".duel-board-stage-grid", "max-width"),
-            Some("min(100%, 760px, calc(74dvh * 1.0588))"),
-            "Base .duel-board-stage-grid must cap stacked width at 760px with a 74dvh aspect-ratio height guard"
+            Some("min(100%, 760px, calc(74lvh * 1.0588))"),
+            "Base .duel-board-stage-grid must cap stacked width at 760px with a scroll-invariant 74lvh aspect-ratio height guard"
         );
+        // No Duel Board sizing rule (card workspace or Bootcamp) may use dynamic viewport units
+        // (`dvh`, `dvmin`, `dvmax`, `dvb`) because mobile landscape browser chrome expand/collapse
+        // during scrolling mutates dynamic viewport height and causes the board to jump in size.
+        for r in &nested_rules {
+            let targets_duel_board = r.selectors.iter().any(|s| {
+                s.ends_with(".duel-board-stage")
+                    || s.ends_with(".duel-board-stage-grid")
+                    || s.ends_with(".duel-board-wrapper")
+                    || s.ends_with("#duel-board-svg")
+                    || s.ends_with(".duel-board-svg")
+            });
+            if targets_duel_board {
+                for &(prop, val) in &r.declarations {
+                    assert!(
+                        !val.contains("dvh")
+                            && !val.contains("dvmin")
+                            && !val.contains("dvmax")
+                            && !val.contains("dvb"),
+                        "Duel board CSS rule {:?} ({prop}: {val}) must not use dynamic viewport units (causes mobile landscape scroll resize jitter)",
+                        r.selectors
+                    );
+                }
+            }
+        }
         assert_eq!(
             find_rule_prop(&rules, None, ".duel-board-stage-grid", "margin-inline"),
             Some("auto"),

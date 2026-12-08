@@ -3637,7 +3637,8 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   gap: 0.65rem;
   align-items: start;
   min-width: 0;
-  max-width: min(100%, 760px, calc(74dvh * 1.0588));
+  /* Use scroll-invariant `lvh` (not `dvh`) so mobile landscape browser chrome show/hide never resizes the board while scrolling. */
+  max-width: min(100%, 760px, calc(74lvh * 1.0588));
   margin-inline: auto;
 }
 
@@ -5083,7 +5084,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
    definitions so compact 2-column card overrides win cleanly in the cascade. */
 @media (min-width: 1121px) {
   /* Stacked desktop/laptop view (container < 960px, ~1121px–1600px viewports):
-     Base .duel-board-stage-grid already caps width at min(100%, 760px, calc(74dvh * 1.0588))
+     Base .duel-board-stage-grid already caps width at min(100%, 760px, calc(74lvh * 1.0588))
      centered, while this rule locks the step panel height with internal scroll. */
   @container duel-board-stage (width < 960px) {
     .board-steps-panel {
@@ -20735,7 +20736,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   .bootcamp-board-frame .duel-board-stage-grid {
     max-width: 100%;
     grid-template-columns:
-      minmax(0, min(820px, calc(68dvh * 1.0588)))
+      minmax(0, min(820px, calc(68lvh * 1.0588)))
       clamp(280px, 34%, 400px);
     justify-content: center;
     gap: 0.75rem;
@@ -20775,21 +20776,21 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 
   .bootcamp-board-frame #duel-board-svg,
   .bootcamp-board-frame .duel-board-svg {
-    max-width: min(820px, calc(68dvh * 1.0588));
+    max-width: min(820px, calc(68lvh * 1.0588));
   }
 }
 
 @container duel-board-stage (width >= 1280px) {
   .bootcamp-board-frame .duel-board-stage-grid {
     grid-template-columns:
-      minmax(0, min(980px, calc(74dvh * 1.0588)))
+      minmax(0, min(980px, calc(74lvh * 1.0588)))
       clamp(380px, 36%, 560px);
     justify-content: center;
   }
 
   .bootcamp-board-frame #duel-board-svg,
   .bootcamp-board-frame .duel-board-svg {
-    max-width: min(980px, calc(74dvh * 1.0588));
+    max-width: min(980px, calc(74lvh * 1.0588));
   }
 }
 

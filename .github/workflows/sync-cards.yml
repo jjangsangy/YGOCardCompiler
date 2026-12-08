@@ -10,6 +10,8 @@ name: Sync Cards & Deploy to GitHub Pages
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
 
 concurrency:
   group: pages
@@ -19,10 +21,6 @@ jobs:
   build:
     name: Build Card Data, WASM & Static Site
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -63,6 +61,14 @@ jobs:
           sudo install -m 0755 /tmp/binaryen-*/bin/wasm-opt /usr/local/bin/wasm-opt
           wasm-opt --version
 
+      - name: Restore cached card manifest (for incremental diffs & release dates)
+        uses: actions/cache/restore@v4
+        with:
+          path: web/public/data/manifest.json
+          key: cards-manifest-${{ github.run_id }}
+          restore-keys: |
+            cards-manifest-
+
       - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
         run: |
           mkdir -p data
@@ -78,6 +84,13 @@ jobs:
           --strings-delta data/strings-delta.conf
           --output-dir web/public/data
           --summary-json target/sync-summary.json
+
+      - name: Save updated card manifest to Actions cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: web/public/data/manifest.json
+          key: cards-manifest-${{ github.run_id }}
 
       - name: Install web dependencies
         working-directory: web
@@ -120,22 +133,23 @@ jobs:
           --status-level fail --final-status-level fail
           -E 'binary(oracle_corpus) & test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
 
-      - name: Stage weekly release artifacts
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+      - name: Stage weekly card data bundle & write run summary
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          mkdir -p target/weekly-release-assets
-          cp -f web/dist/data/cards-index.bin target/weekly-release-assets/cards-index.bin
-          cp -f web/dist/data/popularity.bin target/weekly-release-assets/popularity.bin
-          cp -f web/public/data/manifest.json target/weekly-release-assets/manifest.json
-          cp -f target/sync-summary.json target/weekly-release-assets/sync-summary.json
+          mkdir -p target/weekly-card-data
+          cp -f web/dist/data/cards-index.bin target/weekly-card-data/cards-index.bin
+          cp -f web/dist/data/popularity.bin target/weekly-card-data/popularity.bin
+          cp -f web/public/data/manifest.json target/weekly-card-data/manifest.json
+          cp -f target/sync-summary.json target/weekly-card-data/sync-summary.json
+          bun web/scripts/weekly-sync-summary.ts --assets-dir target/weekly-card-data
 
-      - name: Upload weekly release artifacts
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+      - name: Upload weekly card data artifact
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-release-assets
-          path: target/weekly-release-assets
-          retention-days: 7
+          name: weekly-card-data
+          path: target/weekly-card-data
+          retention-days: 30
           if-no-files-found: error
 
       - name: Setup GitHub Pages
@@ -150,9 +164,6 @@ jobs:
     name: Deploy to ygocardcompiler.site
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -160,36 +171,3 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
-
-  release:
-    name: Update Manifest, README & Publish Weekly Release
-    needs: [build, deploy]
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Download weekly release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: weekly-release-assets
-          path: target/weekly-release-assets
-
-      - name: Sync manifest/README to main and publish weekly GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >
-          bun web/scripts/weekly-release.ts
-          --repo-dir .
-          --assets-dir target/weekly-release-assets
-          --branch main
-          --remote origin

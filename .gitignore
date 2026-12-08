@@ -25,6 +25,7 @@
 /web/dist/
 /web/public/data/*.pack
 /web/public/data/*.bin
+/web/public/data/manifest.json
 /web/public/data/frames/
 
 # Generated wasm-bindgen JS bindings, WASM binary, type definitions, and JS snippets

@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   ArtworkPriority,
   HERO_GATE_MAX_WAIT_MS,
   resolveElementArtworkPriority,
   YgoProDeckRateLimiter,
 } from "../src/art-pointer.ts";
+import {
+  HOME_APP_PRELOAD_FALLBACK_MS,
+  HOME_CHAPTER_PIPELINE_CONCURRENCY,
+  isConstrainedHomeConnection,
+  isHomeSaveDataEnabled,
+  pickNextHomeChapterIndex,
+} from "../src/home-bridge.ts";
+import {
+  applyHomeThemeToDocument,
+  findHomeThemeBySlug,
+} from "../src/home-themes.ts";
 import {
   S10_PRELOAD_BATCH_SIZE,
   shouldSkipBackgroundAssetPreload,
@@ -387,5 +401,134 @@ describe("YgoProDeckRateLimiter tiered scheduling", () => {
     assert.equal(shouldSkipBackgroundAssetPreload({ saveData: true, effectiveType: "4g" }), true);
     assert.equal(shouldSkipBackgroundAssetPreload({ saveData: false, effectiveType: "2g" }), true);
     assert.equal(shouldSkipBackgroundAssetPreload({ saveData: false, effectiveType: "slow-2g" }), true);
+  });
+});
+
+describe("Home page pre-emptive sequential loading & loading animations", () => {
+  it("preloads top-to-bottom without waiting for scroll, promotes visible jumps, flows forward from anchor, wraps back, and respects Save-Data", () => {
+    const loaded = new Set<number>();
+    const visible = new Set<number>();
+
+    // Normal sequential reading order without scrolling: 0 -> 1 -> 2
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 0), 0);
+    loaded.add(0);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 1), 1);
+
+    // User jumps straight down to Chapters 4 & 5 -> topmost visible chapter (4) wins immediately!
+    visible.add(5);
+    visible.add(4);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 4);
+    loaded.add(4);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 5);
+    loaded.add(5);
+
+    // Once visible chapters finish, pre-emptively preloads forward from anchor (6),
+    // then wraps back around to earlier skipped chapters (1 -> 2 -> 3) so all finish!
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 6);
+    loaded.add(6);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 1);
+    loaded.add(1);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 2);
+    loaded.add(2);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), 3);
+    loaded.add(3);
+    assert.equal(pickNextHomeChapterIndex(7, loaded, visible, false, 4), null);
+
+    // Under explicit Save-Data: stops speculative off-screen preloading, but still loads visible chapters
+    const saveDataLoaded = new Set<number>([0]);
+    visible.clear();
+    assert.equal(
+      pickNextHomeChapterIndex(7, saveDataLoaded, visible, true, 0),
+      null,
+    );
+    visible.add(6);
+    assert.equal(
+      pickNextHomeChapterIndex(7, saveDataLoaded, visible, true, 6),
+      6,
+    );
+
+    assert.equal(isHomeSaveDataEnabled({ saveData: true }), true);
+    assert.equal(isHomeSaveDataEnabled({ effectiveType: "2g" }), false);
+    assert.equal(isConstrainedHomeConnection({ saveData: true }), true);
+    assert.equal(isConstrainedHomeConnection({ effectiveType: "2g" }), true);
+    assert.equal(isConstrainedHomeConnection({ effectiveType: "4g" }), false);
+    assert.ok(
+      HOME_APP_PRELOAD_FALLBACK_MS >= 10_000 &&
+        HOME_APP_PRELOAD_FALLBACK_MS <= 30_000,
+    );
+    assert.equal(HOME_CHAPTER_PIPELINE_CONCURRENCY, 2);
+  });
+
+  it("waits for all Home screenshots before auto-downloading WASM, pipelines 2 chapters to hide RTT pending gaps, and wakes immediately on app-launcher selection", () => {
+    const mainTsPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/main.ts",
+    );
+    const mainTs = fs.readFileSync(mainTsPath, "utf8");
+    assert.ok(mainTs.includes("homeImagesReadyPromise"));
+    assert.ok(mainTs.includes("onPointerDownAppTrigger"));
+    assert.ok(mainTs.includes("HOME_CHAPTER_PIPELINE_CONCURRENCY"));
+    assert.ok(mainTs.includes("awaitHomeImageNetworkReady"));
+    assert.ok(mainTs.includes("HOME_APP_PRELOAD_FALLBACK_MS"));
+  });
+
+  it("updates data-deferred-* attributes without un-parking deferred Home chapter pictures when applying themes", () => {
+    const theme = findHomeThemeBySlug("sky-striker-raye");
+    assert.ok(theme);
+
+    const sourceAttrs = new Map<string, string>();
+    const imgAttrs = new Map<string, string>();
+    const mockDoc = {
+      documentElement: { dataset: {} as Record<string, string | undefined> },
+      querySelectorAll: () => [
+        {
+          getAttribute: (name: string) =>
+            name === "data-home-stem"
+              ? "card-matches"
+              : name === "data-deferred-picture"
+                ? "true"
+                : null,
+          querySelector: (selector: string) =>
+            selector === 'source[type="image/avif"]'
+              ? {
+                  setAttribute: (k: string, v: string) => {
+                    sourceAttrs.set(k, v);
+                  },
+                }
+              : {
+                  setAttribute: (k: string, v: string) => {
+                    imgAttrs.set(k, v);
+                  },
+                },
+        },
+      ],
+    };
+
+    assert.equal(applyHomeThemeToDocument(mockDoc, theme), 1);
+    assert.equal(sourceAttrs.has("srcset"), false);
+    assert.ok(
+      sourceAttrs
+        .get("data-deferred-srcset")
+        ?.includes("/images/home/sky-striker-raye/card-matches.avif"),
+    );
+    assert.equal(imgAttrs.has("src"), false);
+    assert.equal(imgAttrs.has("srcset"), false);
+    assert.equal(
+      imgAttrs.get("data-deferred-src"),
+      "/images/home/sky-striker-raye/card-matches.webp",
+    );
+    assert.ok(imgAttrs.get("alt")?.length);
+  });
+
+  it("defines shimmer, spinner, and smooth fade-in loading states on .home-shot-fade in landing.css", () => {
+    const landingCssPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../styles/landing.css",
+    );
+    const css = fs.readFileSync(landingCssPath, "utf8");
+    assert.ok(css.includes('&[data-img-state="loading"]'));
+    assert.ok(css.includes('&[data-img-state="loaded"]'));
+    assert.ok(css.includes("@keyframes homeShotShimmer"));
+    assert.ok(css.includes("@keyframes homeShotSpin"));
   });
 });

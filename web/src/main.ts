@@ -9,7 +9,13 @@ import {
   buildBrowseSearchUrl,
   extractInternalSpaHref,
   fallbackPictureAvifToWebp,
+  HOME_APP_PRELOAD_FALLBACK_MS,
+  HOME_CHAPTER_PIPELINE_CONCURRENCY,
+  type HomeNetworkHint,
+  isConstrainedHomeConnection,
   isHomePath,
+  isHomeSaveDataEnabled,
+  pickNextHomeChapterIndex,
   resolveBootMode,
   resolveLoaderKeyAction,
   resolveStaticHomeShortcut,
@@ -44,6 +50,17 @@ export interface MountOptions {
   forceRefresh?: boolean;
 }
 
+export interface BackgroundPreloadOptions {
+  /**
+   * When true, stages speculative background fetches sequentially
+   * (`WASM` -> `cards-index.bin.zst` -> `popularity.bin`) so Home page screenshots
+   * aren't starved by multiple concurrent binary downloads on slow links.
+   * Navigating into the app immediately promotes all remaining assets in parallel
+   * at `"high"` priority while reusing any in-flight promises.
+   */
+  staged?: boolean;
+}
+
 export interface BootController {
   isHomePath: typeof isHomePath;
   isMounted: () => boolean;
@@ -51,6 +68,7 @@ export interface BootController {
   startBackgroundPreload: (
     priority?: FetchPriority,
     forceRefresh?: boolean,
+    options?: BackgroundPreloadOptions,
   ) => void;
   mountAppWithPreloadedIndex: (options?: MountOptions) => Promise<void>;
   navigateFromStaticHome: (href: string) => void;
@@ -79,6 +97,9 @@ let artSwScheduled = false;
 let pendingOpenShortcutsOnMount = false;
 let cancelDeferredPreload: (() => void) | null = null;
 let loaderDismissedToHome = false;
+let homeImagesReadyPromise: Promise<void> = Promise.resolve();
+let wakeHomeSequentialImagePump: (() => void) | null = null;
+let stagedPreloadGeneration = 0;
 
 function loadWasmBindingsModule(): Promise<WasmBindingsModule> {
   if (!wasmBindingsPromise) {
@@ -193,6 +214,7 @@ function setStaticHomeElementsVisible(visible: boolean): void {
       heroImg.removeAttribute("loading");
       heroImg.setAttribute("fetchpriority", "high");
     }
+    wakeHomeSequentialImagePump?.();
   }
   document.documentElement.dataset.boot = visible ? "home" : "app";
 }
@@ -283,14 +305,10 @@ async function compileWasmWithProgress(
   );
 }
 
-/**
- * Starts downloading and pre-compiling the app module, `cards-index.bin` (IDB first),
- * and `popularity.bin` in the background without blocking main-thread TBT.
- */
-export function startBackgroundPreload(
-  priority: FetchPriority = "high",
-  forceRefresh = false,
-): void {
+function ensureWasmPreload(
+  priority: FetchPriority,
+  forceRefresh: boolean,
+): Promise<WebAssembly.Module> {
   if (forceRefresh || !wasmModulePromise) {
     wasmProgress.loadedBytes = 0;
     wasmProgress.totalBytes = FALLBACK_WASM_RAW_BYTES;
@@ -318,7 +336,13 @@ export function startBackgroundPreload(
     wasmModulePromise = p;
     void p.catch(() => {});
   }
+  return wasmModulePromise;
+}
 
+function ensureIndexPreload(
+  priority: FetchPriority,
+  forceRefresh: boolean,
+): Promise<IndexLoadTelemetry> {
   if (forceRefresh || !indexTelemetryPromise) {
     indexProgress.loadedBytes = 0;
     indexProgress.totalBytes = FALLBACK_INDEX_RAW_BYTES;
@@ -356,10 +380,13 @@ export function startBackgroundPreload(
     indexTelemetryPromise = p;
     void p.catch(() => {});
   }
+  return indexTelemetryPromise;
+}
 
+function ensurePopularityPreload(): Promise<PopularityLoadTelemetry> {
   if (!popularityTelemetryPromise) {
     // Popularity rankings are optional browse-sort metadata; keep at low priority
-    // so they never contend with critical WASM or cards-index.bin boot fetches.
+    // so they never contend with critical WASM or cards-index.bin.zst boot fetches.
     const p = loadLocalPopularityWithCache("low")
       .then((res) => {
         if (res.sidecarBytes && res.sidecarBytes.byteLength > 0) {
@@ -379,6 +406,53 @@ export function startBackgroundPreload(
       });
     popularityTelemetryPromise = p;
   }
+  return popularityTelemetryPromise;
+}
+
+/**
+ * Starts downloading and pre-compiling the WASM module, `cards-index.bin.zst` (IDB first),
+ * and `popularity.bin` in the background without blocking main-thread TBT.
+ *
+ * When `options.staged` is true (Home background warmup), downloads stage cleanly
+ * one binary at a time (`WASM` -> `cards-index.bin.zst` -> `popularity.bin`) so
+ * Home screenshots stay crisp while WASM still warms pre-emptively. Calling again
+ * with `staged: false` (e.g., on navigation) immediately starts any remaining
+ * assets in parallel while reusing in-flight promises.
+ */
+export function startBackgroundPreload(
+  priority: FetchPriority = "high",
+  forceRefresh = false,
+  options: BackgroundPreloadOptions = {},
+): void {
+  const staged = Boolean(options.staged) && !forceRefresh;
+  stagedPreloadGeneration += 1;
+  const generation = stagedPreloadGeneration;
+
+  const wasmP = ensureWasmPreload(priority, forceRefresh);
+
+  if (staged) {
+    void wasmP
+      .then(() => {
+        if (stagedPreloadGeneration !== generation) {
+          return;
+        }
+        void loadWasmBindingsModule().catch(() => {});
+        const indexP = ensureIndexPreload(priority, false);
+        void indexP
+          .then(() => {
+            if (stagedPreloadGeneration !== generation) {
+              return;
+            }
+            void ensurePopularityPreload();
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+    return;
+  }
+
+  void ensureIndexPreload(priority, forceRefresh);
+  void ensurePopularityPreload();
 }
 
 function nextAnimationFrame(): Promise<void> {
@@ -408,31 +482,40 @@ function scheduleArtServiceWorkerOnce(storageCache: StorageCacheModule): void {
 }
 
 /**
- * On static HTML-first Home (`/`), waits until BOTH `window` `"load"` and the
- * initial paint + a short post-load breathing window have finished before
- * launching low-priority background downloads, so LCP/FCP never contend with
- * WASM or `cards-index.bin` on constrained mobile pipes. Any early user
- * interaction immediately wakes background preloading.
+ * On static HTML-first Home (`/`), waits until `window` `"load"`, initial paint,
+ * and ALL Home screenshots (`Hero + Chapters 01..07`, bounded by
+ * `HOME_APP_PRELOAD_FALLBACK_MS`) have finished loading before starting low-priority
+ * background WASM/`cards-index.bin.zst` preloading, so Home visuals always get
+ * 100% of bandwidth. Selecting any app-launcher element (`#boot-search-input`,
+ * `#boot-shortcuts-btn`, or an internal non-home link) immediately starts app
+ * preloading at `"high"` priority; `Save-Data` / `2g` connections skip automatic
+ * multi-MB speculative preload until the user enters the app.
  */
-function schedulePostLoadBackgroundPreload(delayMs = 1100): void {
+function schedulePostLoadBackgroundPreload(delayMs = 150): void {
   if (cancelDeferredPreload) {
     cancelDeferredPreload();
     cancelDeferredPreload = null;
   }
 
+  const nav = navigator as Navigator & { connection?: HomeNetworkHint };
+  const constrainedConnection = isConstrainedHomeConnection(nav.connection);
+
   let fired = false;
   let delayTimer: number | null = null;
+  let fallbackTimer: number | null = null;
   let raf1: number | null = null;
   let raf2: number | null = null;
 
   const cleanup = () => {
     window.removeEventListener("load", onWindowLoad);
-    window.removeEventListener("pointerdown", triggerNow);
-    window.removeEventListener("keydown", triggerNow);
-    document.removeEventListener("focusin", triggerNow);
+    document.removeEventListener("pointerdown", onPointerDownAppTrigger);
     if (delayTimer !== null) {
       window.clearTimeout(delayTimer);
       delayTimer = null;
+    }
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
     }
     if (raf1 !== null) {
       window.cancelAnimationFrame(raf1);
@@ -447,24 +530,68 @@ function schedulePostLoadBackgroundPreload(delayMs = 1100): void {
     }
   };
 
-  const triggerNow = () => {
+  const triggerBackgroundPreload = (priority: FetchPriority = "low") => {
     if (fired) {
       return;
     }
     fired = true;
     cleanup();
-    startBackgroundPreload("low", false);
+    startBackgroundPreload(priority, false);
+  };
+
+  const onPointerDownAppTrigger = (event: Event) => {
+    if (fired) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (!target) {
+      return;
+    }
+    if (
+      target.closest("#boot-search-input") ||
+      target.closest("#boot-shortcuts-btn")
+    ) {
+      triggerBackgroundPreload("high");
+      return;
+    }
+    const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
+    if (anchor) {
+      const href = extractInternalSpaHref(anchor);
+      if (href && !isHomePath(href.split("?", 1)[0] ?? "/")) {
+        triggerBackgroundPreload("high");
+      }
+    }
   };
 
   const scheduleAfterPaint = () => {
-    if (fired) {
+    if (fired || constrainedConnection) {
       return;
     }
     raf1 = window.requestAnimationFrame(() => {
       raf1 = null;
       raf2 = window.requestAnimationFrame(() => {
         raf2 = null;
-        delayTimer = window.setTimeout(triggerNow, delayMs);
+        void Promise.race([
+          homeImagesReadyPromise,
+          new Promise<void>((resolve) => {
+            fallbackTimer = window.setTimeout(() => {
+              fallbackTimer = null;
+              resolve();
+            }, HOME_APP_PRELOAD_FALLBACK_MS);
+          }),
+        ]).then(() => {
+          if (fallbackTimer !== null) {
+            window.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          if (fired) {
+            return;
+          }
+          delayTimer = window.setTimeout(
+            () => triggerBackgroundPreload("low"),
+            delayMs,
+          );
+        });
       });
     });
   };
@@ -476,17 +603,8 @@ function schedulePostLoadBackgroundPreload(delayMs = 1100): void {
 
   cancelDeferredPreload = cleanup;
 
-  window.addEventListener("pointerdown", triggerNow, {
+  document.addEventListener("pointerdown", onPointerDownAppTrigger, {
     passive: true,
-    once: true,
-  });
-  window.addEventListener("keydown", triggerNow, {
-    passive: true,
-    once: true,
-  });
-  document.addEventListener("focusin", triggerNow, {
-    passive: true,
-    once: true,
   });
 
   if (document.readyState === "complete") {
@@ -1048,25 +1166,360 @@ function initHomeScrollParallax(): void {
   }
 }
 
+function isUnactivatedHomeImageSrc(src: string | null): boolean {
+  return !src || src.startsWith("data:image/svg+xml");
+}
+
+function setHomeShotImageState(
+  img: HTMLImageElement,
+  state: "loading" | "loaded",
+): void {
+  const fade = img.closest(".home-shot-fade");
+  if (fade) {
+    fade.setAttribute("data-img-state", state);
+  }
+}
+
+function decodeAndRevealHomeImage(img: HTMLImageElement): void {
+  const decodeP =
+    typeof img.decode === "function"
+      ? img.decode().catch(() => {})
+      : Promise.resolve();
+  void Promise.race([
+    decodeP,
+    new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 400);
+    }),
+  ]).then(() => {
+    setHomeShotImageState(img, "loaded");
+  });
+}
+
+/**
+ * Resolves as soon as the image's network download finishes (`load` or `error`/timeout),
+ * while running `img.decode()` + smooth fade-in asynchronously so the next pipelined
+ * image never waits on CPU image decoding before starting its network transfer.
+ */
+function awaitHomeImageNetworkReady(
+  img: HTMLImageElement,
+  timeoutMs = 8000,
+): Promise<void> {
+  const isAlreadyLoaded =
+    img.complete &&
+    img.naturalWidth > 0 &&
+    !isUnactivatedHomeImageSrc(img.getAttribute("src"));
+
+  if (isAlreadyLoaded) {
+    decodeAndRevealHomeImage(img);
+    return Promise.resolve();
+  }
+
+  setHomeShotImageState(img, "loading");
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (shouldDecode: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timer);
+      img.removeEventListener("load", onLoad);
+      img.removeEventListener("error", onError);
+      if (shouldDecode) {
+        decodeAndRevealHomeImage(img);
+      } else {
+        setHomeShotImageState(img, "loaded");
+      }
+      resolve();
+    };
+
+    const onLoad = () => {
+      if (isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
+        return;
+      }
+      finish(true);
+    };
+
+    const onError = () => {
+      if (isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
+        return;
+      }
+      const recovered = fallbackPictureAvifToWebp(img, {
+        allowEmptyCurrentSrc: true,
+      });
+      if (!recovered) {
+        finish(false);
+      }
+    };
+
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    img.addEventListener("load", onLoad);
+    img.addEventListener("error", onError);
+
+    if (
+      img.complete &&
+      img.naturalWidth === 0 &&
+      !isUnactivatedHomeImageSrc(img.getAttribute("src"))
+    ) {
+      onError();
+    }
+  });
+}
+
+function activateDeferredHomePicture(
+  picture: HTMLPictureElement,
+  img: HTMLImageElement,
+  priority: "high" | "low",
+): void {
+  // Set loading & fetchpriority BEFORE restoring src/srcset so Chromium
+  // dispatches the initial request with the requested priority.
+  img.loading = "eager";
+  img.setAttribute("fetchpriority", priority);
+  const source = picture.querySelector<HTMLSourceElement>(
+    'source[type="image/avif"]',
+  );
+  if (source) {
+    const deferredAvif = source.getAttribute("data-deferred-srcset");
+    if (deferredAvif) {
+      source.setAttribute("srcset", deferredAvif);
+      source.removeAttribute("data-deferred-srcset");
+    }
+  }
+  const deferredWebpSrcset = img.getAttribute("data-deferred-srcset");
+  if (deferredWebpSrcset) {
+    img.setAttribute("srcset", deferredWebpSrcset);
+    img.removeAttribute("data-deferred-srcset");
+  }
+  const deferredWebpSrc = img.getAttribute("data-deferred-src");
+  if (deferredWebpSrc) {
+    img.setAttribute("src", deferredWebpSrc);
+    img.removeAttribute("data-deferred-src");
+  }
+  picture.removeAttribute("data-deferred-picture");
+}
+
+/**
+ * Coordinates Home page screenshot loading pre-emptively in reading order:
+ * 1. Hero screenshot (`#home-hero-img`) finishes first with 100% bandwidth.
+ * 2. Chapters 01..07 preload via a 2-deep priority pipeline (`High` front slot +
+ *    `Low` lookahead slot) without waiting for scroll and without ever cancelling
+ *    an in-flight download, hiding per-image network RTT so there is no idle
+ *    "Pending" gap between chapters.
+ * 3. Jumping down the page promotes visible chapters into the next freed slot at
+ *    `fetchpriority="high"` and continues forward from the user's current anchor,
+ *    wrapping back so every chapter finishes into cache.
+ * 4. Resolves `homeImagesReadyPromise` once all Home screenshots finish downloading
+ *    so background WASM/`cards-index.bin.zst` preloading never slows down Home.
+ */
 function initHomePictureFallbacks(): void {
   const homeLanding = document.getElementById("home-landing");
   if (!homeLanding) {
+    homeImagesReadyPromise = Promise.resolve();
     return;
   }
 
+  const nav = navigator as Navigator & { connection?: HomeNetworkHint };
+  const skipOffscreenPrefetch = isHomeSaveDataEnabled(nav.connection);
+
+  const isHomeActive = (): boolean => {
+    if (inflightMountPromise !== null && !loaderDismissedToHome) {
+      return false;
+    }
+    const root = document.documentElement;
+    if (root.dataset.route === "app" || root.dataset.boot === "app") {
+      return false;
+    }
+    return !homeLanding.hidden;
+  };
+
+  // Attach fallback recovery for any picture img (including already-active images)
   const pictureImages =
     homeLanding.querySelectorAll<HTMLImageElement>("picture img");
   for (const img of pictureImages) {
     img.addEventListener("error", () => {
+      if (isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
+        return;
+      }
       fallbackPictureAvifToWebp(img, { allowEmptyCurrentSrc: true });
     });
-
-    // If an eager above-the-fold AVIF request already failed before this
-    // deferred module executed, immediately fall back to its WebP <img> src.
     if (img.complete && img.naturalWidth === 0) {
-      fallbackPictureAvifToWebp(img, {
-        allowEmptyCurrentSrc: img.loading !== "lazy",
+      if (!isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
+        fallbackPictureAvifToWebp(img, {
+          allowEmptyCurrentSrc: img.loading !== "lazy",
+        });
+      }
+    }
+  }
+
+  const heroImg = document.getElementById(
+    "home-hero-img",
+  ) as HTMLImageElement | null;
+  const chapterPictures = Array.from(
+    homeLanding.querySelectorAll<HTMLPictureElement>(".home-chapter picture"),
+  );
+
+  const loadedIndices = new Set<number>();
+  const startedIndices = new Set<number>();
+  const inFlightIndices = new Set<number>();
+  const visibleIndices = new Set<number>();
+  let heroSettled = !heroImg;
+  let anchorIndex = 0;
+  let imagesReadyResolved = false;
+  let resolveImagesReady: () => void = () => {};
+
+  homeImagesReadyPromise = new Promise<void>((resolve) => {
+    resolveImagesReady = () => {
+      if (!imagesReadyResolved) {
+        imagesReadyResolved = true;
+        resolve();
+      }
+    };
+  });
+
+  if (chapterPictures.length === 0 && heroSettled) {
+    resolveImagesReady();
+  }
+
+  if (typeof IntersectionObserver !== "undefined") {
+    const chapterObserver = new IntersectionObserver(
+      (entries) => {
+        let sawVisible = false;
+        let topmostVisible: number | null = null;
+        for (const entry of entries) {
+          const idxStr = entry.target.getAttribute("data-home-chapter-idx");
+          const idx = idxStr ? Number(idxStr) : -1;
+          if (idx < 0) continue;
+          if (entry.isIntersecting) {
+            visibleIndices.add(idx);
+            sawVisible = true;
+          } else {
+            visibleIndices.delete(idx);
+          }
+        }
+        for (const idx of visibleIndices) {
+          if (topmostVisible === null || idx < topmostVisible) {
+            topmostVisible = idx;
+          }
+        }
+        if (topmostVisible !== null) {
+          anchorIndex = topmostVisible;
+        }
+        if (sawVisible) {
+          pumpSequentialChapters();
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+
+    chapterPictures.forEach((pic, idx) => {
+      const target = pic.closest(".home-shot-fade") ?? pic;
+      target.setAttribute("data-home-chapter-idx", String(idx));
+      chapterObserver.observe(target);
+    });
+  }
+
+  const maxPipelineConcurrency = skipOffscreenPrefetch
+    ? 1
+    : HOME_CHAPTER_PIPELINE_CONCURRENCY;
+
+  const pumpSequentialChapters = (): void => {
+    if (!heroSettled || !isHomeActive()) {
+      return;
+    }
+
+    while (isHomeActive() && inFlightIndices.size < maxPipelineConcurrency) {
+      const nextIdx = pickNextHomeChapterIndex(
+        chapterPictures.length,
+        startedIndices,
+        visibleIndices,
+        skipOffscreenPrefetch,
+        anchorIndex,
+      );
+      if (nextIdx === null) {
+        if (
+          inFlightIndices.size === 0 &&
+          (skipOffscreenPrefetch ||
+            loadedIndices.size >= chapterPictures.length)
+        ) {
+          resolveImagesReady();
+        }
+        break;
+      }
+
+      startedIndices.add(nextIdx);
+      const pic = chapterPictures[nextIdx];
+      const img = pic.querySelector<HTMLImageElement>("img");
+      if (!img) {
+        loadedIndices.add(nextIdx);
+        if (loadedIndices.size >= chapterPictures.length) {
+          resolveImagesReady();
+        }
+        continue;
+      }
+
+      const isFrontOrVisible =
+        inFlightIndices.size === 0 || visibleIndices.has(nextIdx);
+      inFlightIndices.add(nextIdx);
+
+      if (pic.getAttribute("data-deferred-picture") === "true") {
+        activateDeferredHomePicture(
+          pic,
+          img,
+          isFrontOrVisible ? "high" : "low",
+        );
+      }
+
+      if (chapterPictures.length > 0 && visibleIndices.size === 0) {
+        anchorIndex = (nextIdx + 1) % chapterPictures.length;
+      }
+
+      // Never cancel an in-flight download on scroll — let it finish into cache cleanly.
+      void awaitHomeImageNetworkReady(img, 8000).then(() => {
+        inFlightIndices.delete(nextIdx);
+        loadedIndices.add(nextIdx);
+        if (
+          loadedIndices.size >= chapterPictures.length &&
+          inFlightIndices.size === 0
+        ) {
+          resolveImagesReady();
+        }
+        pumpSequentialChapters();
       });
+    }
+  };
+
+  wakeHomeSequentialImagePump = pumpSequentialChapters;
+
+  const onHeroSettled = (): void => {
+    heroSettled = true;
+    if (skipOffscreenPrefetch || chapterPictures.length === 0) {
+      resolveImagesReady();
+    }
+    pumpSequentialChapters();
+  };
+
+  if (typeof MutationObserver !== "undefined") {
+    const routeObserver = new MutationObserver(() => {
+      if (isHomeActive()) {
+        if (heroImg && !heroSettled) {
+          void awaitHomeImageNetworkReady(heroImg, 8000).then(onHeroSettled);
+        } else {
+          pumpSequentialChapters();
+        }
+      }
+    });
+    routeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-boot", "data-route"],
+    });
+  }
+
+  if (isHomeActive()) {
+    if (heroImg) {
+      void awaitHomeImageNetworkReady(heroImg, 8000).then(onHeroSettled);
+    } else {
+      onHeroSettled();
     }
   }
 }

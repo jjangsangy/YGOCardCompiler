@@ -373,12 +373,19 @@ export function applyHomeThemeToDocument(
     const attrs = buildHomePictureAttrs(theme, stem);
     const source = picture.querySelector('source[type="image/avif"]');
     const img = picture.querySelector("img");
+    const isDeferred = picture.getAttribute("data-deferred-picture") === "true";
     if (source) {
-      source.setAttribute("srcset", attrs.avifSrcset);
+      source.setAttribute(
+        isDeferred ? "data-deferred-srcset" : "srcset",
+        attrs.avifSrcset,
+      );
     }
     if (img) {
-      img.setAttribute("src", attrs.webpSrc);
-      img.setAttribute("srcset", attrs.webpSrcset);
+      img.setAttribute(isDeferred ? "data-deferred-src" : "src", attrs.webpSrc);
+      img.setAttribute(
+        isDeferred ? "data-deferred-srcset" : "srcset",
+        attrs.webpSrcset,
+      );
       img.setAttribute("alt", attrs.alt);
     }
     updated++;

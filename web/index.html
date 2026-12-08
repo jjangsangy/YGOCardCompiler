@@ -55,6 +55,9 @@
       const p = location.pathname.replace(/\/+$/, "") || "/";
       const isHome = p === "/" || p === "/index.html";
       document.documentElement.dataset.boot = isHome ? "home" : "app";
+      if (isHome) {
+        document.documentElement.dataset.homeChaptersInit = "pending";
+      }
       const themes = [
         ["dragoon", "/images/home/dragoon"],
         ["sky-striker-raye", "/images/home/sky-striker-raye"],
@@ -653,6 +656,15 @@
                         if (heroImg) {
                           heroImg.removeAttribute("loading");
                           heroImg.setAttribute("fetchpriority", "high");
+                          const fade = heroImg.closest(".home-shot-fade");
+                          if (fade) {
+                            fade.setAttribute(
+                              "data-img-state",
+                              heroImg.complete && heroImg.naturalWidth > 0
+                                ? "loaded"
+                                : "loading",
+                            );
+                          }
                         }
                       }
                     })();
@@ -832,13 +844,6 @@
         </div>
       </div>
     </section>
-    <script>
-      (() => {
-        if (document.documentElement.dataset.boot === "home") {
-          window.__YGO_APPLY_HOME_THEME_ALL__?.();
-        }
-      })();
-    </script>
 
     <section class="home-chapter" aria-labelledby="home-ch-05">
       <div class="home-chapter-rail">
@@ -1119,6 +1124,44 @@
       </p>
     </footer>
   </main>
+  <script>
+    (() => {
+      if (document.documentElement.dataset.boot === "home") {
+        window.__YGO_APPLY_HOME_THEME_ALL__?.();
+      }
+      const pics = document.querySelectorAll(
+        "#home-landing .home-chapter picture",
+      );
+      for (const pic of pics) {
+        const srcEl = pic.querySelector('source[type="image/avif"]');
+        const img = pic.querySelector("img");
+        if (!img) continue;
+        pic.setAttribute("data-deferred-picture", "true");
+        if (srcEl) {
+          const avifSrcset = srcEl.getAttribute("srcset");
+          if (avifSrcset) {
+            srcEl.setAttribute("data-deferred-srcset", avifSrcset);
+            srcEl.removeAttribute("srcset");
+          }
+        }
+        const webpSrc = img.getAttribute("src");
+        const webpSrcset = img.getAttribute("srcset");
+        if (webpSrc) {
+          img.setAttribute("data-deferred-src", webpSrc);
+          img.removeAttribute("src");
+        }
+        if (webpSrcset) {
+          img.setAttribute("data-deferred-srcset", webpSrcset);
+          img.removeAttribute("srcset");
+        }
+        const fade = pic.closest(".home-shot-fade");
+        if (fade) {
+          fade.setAttribute("data-img-state", "loading");
+        }
+      }
+      delete document.documentElement.dataset.homeChaptersInit;
+    })();
+  </script>
 
   <script type="module" src="/src/main.ts" onerror="window.__YGO_BOOT_MODULE_ERROR__ && window.__YGO_BOOT_MODULE_ERROR__()"></script>
 </body>

@@ -816,7 +816,12 @@ html[data-home-reveal="ready"] {
 }
 
 /* Smooth eased multi-stop CSS mask: center 88-92% stays 100% crisp & bright; outer 7-11% melts seamlessly into var(--bg-dark) */
+html[data-home-chapters-init="pending"] .home-chapter {
+  display: none !important;
+}
+
 .home-shot-fade {
+  aspect-ratio: 16 / 9;
   --shot-mask:
     linear-gradient(
       to right,
@@ -865,6 +870,104 @@ html[data-home-reveal="ready"] {
     height: auto;
     aspect-ratio: 16 / 9;
     object-fit: cover;
+    transition:
+      opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  &::before,
+  &::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.28s ease;
+  }
+
+  &::before {
+    inset: 0;
+    z-index: 2;
+    background: linear-gradient(
+      110deg,
+      transparent 20%,
+      color-mix(in srgb, var(--glow-a, #6366f1) 18%, rgba(255, 255, 255, 0.08))
+        46%,
+      color-mix(in srgb, var(--glow-b, #38bdf8) 14%, rgba(255, 255, 255, 0.04))
+        56%,
+      transparent 80%
+    );
+    transform: translateX(-100%);
+  }
+
+  &::after {
+    top: 50%;
+    left: 50%;
+    z-index: 3;
+    width: 44px;
+    height: 44px;
+    margin: -22px 0 0 -22px;
+    border-radius: 999px;
+    border: 2px solid
+      color-mix(in srgb, var(--glow-a, #6366f1) 24%, rgba(148, 163, 184, 0.18));
+    border-top-color: var(--glow-a, #818cf8);
+    box-shadow: 0 0 18px
+      color-mix(in srgb, var(--glow-a, #6366f1) 30%, transparent);
+  }
+
+  &[data-img-state="loading"] {
+    background: radial-gradient(
+      ellipse 80% 70% at 50% 45%,
+      rgba(30, 41, 59, 0.72),
+      rgba(11, 16, 30, 0.9)
+    );
+
+    & img {
+      opacity: 0;
+      visibility: hidden;
+      transform: scale(1.012);
+    }
+
+    &::before {
+      opacity: 1;
+      animation: homeShotShimmer 1.65s ease-in-out infinite;
+    }
+
+    &::after {
+      opacity: 1;
+      animation: homeShotSpin 0.9s linear infinite;
+    }
+  }
+
+  &[data-img-state="loaded"] {
+    & img {
+      opacity: 1;
+      visibility: visible;
+      transform: scale(1);
+    }
+
+    &::before,
+    &::after {
+      opacity: 0;
+      animation: none;
+    }
+  }
+}
+
+@keyframes homeShotShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes homeShotSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
   }
 }
 
@@ -1229,6 +1332,16 @@ html[data-home-reveal="ready"] {
     &:focus-visible {
       color: var(--text-primary);
     }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-shot-fade[data-img-state="loading"] img {
+    transform: none;
+  }
+
+  .home-shot-fade img {
+    transition: opacity 0.14s ease;
   }
 }
 

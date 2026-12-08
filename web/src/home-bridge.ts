@@ -278,3 +278,93 @@ export function fallbackPictureAvifToWebp(
   img.setAttribute("src", fallbackSrc);
   return true;
 }
+
+export interface HomeNetworkHint {
+  saveData?: boolean;
+  effectiveType?: string;
+}
+
+/**
+ * Maximum wait after `window.load` + paint before starting background WASM preload
+ * on Home even if one of the below-the-fold chapters stalls on a flaky link.
+ */
+export const HOME_APP_PRELOAD_FALLBACK_MS = 15_000;
+
+/**
+ * Number of Home chapter screenshots kept in flight after Hero finishes:
+ * 1 front-of-queue chapter (`fetchpriority="high"`) + 1 lookahead chapter
+ * (`fetchpriority="low"`) so the next image's network RTT handshake is hidden
+ * behind the current image's transfer (eliminating idle Pending gaps).
+ */
+export const HOME_CHAPTER_PIPELINE_CONCURRENCY = 2;
+
+/**
+ * Returns true only when the user's browser explicitly enables `Save-Data`.
+ */
+export function isHomeSaveDataEnabled(
+  connection?: HomeNetworkHint | null,
+): boolean {
+  return connection?.saveData === true;
+}
+
+/**
+ * Returns true when the browser signals a metered (`Save-Data`) or 2G connection
+ * where multi-megabyte speculative app preloading should yield to explicit user actions.
+ */
+export function isConstrainedHomeConnection(
+  connection?: HomeNetworkHint | null,
+): boolean {
+  if (!connection) {
+    return false;
+  }
+  if (connection.saveData === true) {
+    return true;
+  }
+  return (
+    connection.effectiveType === "slow-2g" || connection.effectiveType === "2g"
+  );
+}
+
+/**
+ * Picks the next below-the-fold Home chapter screenshot to download without
+ * waiting for scroll or cancelling in-flight downloads:
+ * 1. Any unloaded chapter currently near/inside the viewport (topmost first) so
+ *    users who jump down the page get immediate priority once the current image finishes.
+ * 2. When `skipOffscreenPrefetch` is true (`Save-Data`), stops speculative off-screen fetches.
+ * 3. Otherwise pre-emptively preloads forward from `anchorIndex` in reading order
+ *    (`anchorIndex -> end`), then wraps around (`0 -> anchorIndex - 1`) so every
+ *    chapter on the page eventually finishes into cache.
+ */
+export function pickNextHomeChapterIndex(
+  totalChapters: number,
+  loadedIndices: ReadonlySet<number>,
+  visibleIndices: ReadonlySet<number>,
+  skipOffscreenPrefetch = false,
+  anchorIndex = 0,
+): number | null {
+  if (totalChapters <= 0) {
+    return null;
+  }
+  let bestVisible: number | null = null;
+  for (const idx of visibleIndices) {
+    if (idx >= 0 && idx < totalChapters && !loadedIndices.has(idx)) {
+      if (bestVisible === null || idx < bestVisible) {
+        bestVisible = idx;
+      }
+    }
+  }
+  if (bestVisible !== null) {
+    return bestVisible;
+  }
+  if (skipOffscreenPrefetch) {
+    return null;
+  }
+  const normalizedAnchor = Math.max(0, Math.min(totalChapters - 1, anchorIndex));
+  for (let offset = 0; offset < totalChapters; offset += 1) {
+    const idx = (normalizedAnchor + offset) % totalChapters;
+    if (!loadedIndices.has(idx)) {
+      return idx;
+    }
+  }
+  return null;
+}

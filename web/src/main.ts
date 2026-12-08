@@ -11,7 +11,9 @@ import {
   fallbackPictureAvifToWebp,
   isHomePath,
   resolveBootMode,
+  resolveLoaderKeyAction,
   resolveStaticHomeShortcut,
+  shouldDismissLoaderOnBackdropClick,
   shouldInterceptLinkClick,
 } from "./home-bridge";
 import {
@@ -52,6 +54,7 @@ export interface BootController {
   ) => void;
   mountAppWithPreloadedIndex: (options?: MountOptions) => Promise<void>;
   navigateFromStaticHome: (href: string) => void;
+  dismissLoaderToHome: () => void;
 }
 
 declare global {
@@ -75,6 +78,7 @@ let appMounted = false;
 let artSwScheduled = false;
 let pendingOpenShortcutsOnMount = false;
 let cancelDeferredPreload: (() => void) | null = null;
+let loaderDismissedToHome = false;
 
 function loadWasmBindingsModule(): Promise<WasmBindingsModule> {
   if (!wasmBindingsPromise) {
@@ -146,6 +150,7 @@ function getLoaderElements() {
     errorBox: document.getElementById("app-loader-error"),
     errorMsg: document.getElementById("app-loader-error-msg"),
     retryBtn: document.getElementById("app-loader-retry-btn"),
+    homeLink: document.getElementById("app-loader-home-link"),
   };
 }
 
@@ -202,6 +207,11 @@ function setLoaderVisualState(
   }
   els.root.dataset.state = state;
   els.root.hidden = state === "hidden";
+  if (state === "loading" && document.documentElement.dataset.boot === "home") {
+    els.root.dataset.backdrop = "home";
+  } else {
+    delete els.root.dataset.backdrop;
+  }
 
   if (state === "error") {
     if (els.progressStage) {
@@ -256,7 +266,9 @@ function renderCombinedLoaderProgress(detailLabel?: string): void {
   } else {
     setLoaderStatus(
       "Opening YGO Card Compiler…",
-      pct > 0 ? `Loading card database… ${pct}%` : "Preparing the card database…",
+      pct > 0
+        ? `Loading card database… ${pct}%`
+        : "Preparing the card database…",
     );
   }
 }
@@ -494,7 +506,17 @@ export function mountAppWithPreloadedIndex(
     setLoaderVisualState("hidden");
     return Promise.resolve();
   }
+  loaderDismissedToHome = false;
+
   if (inflightMountPromise && !options.forceRefresh) {
+    if (!isPreloadReady()) {
+      setLoaderVisualState("loading");
+      setLoaderStatus(
+        "Opening YGO Card Compiler…",
+        "Preparing the card database…",
+      );
+      renderCombinedLoaderProgress();
+    }
     return inflightMountPromise;
   }
 
@@ -532,7 +554,7 @@ export function mountAppWithPreloadedIndex(
       ]);
     let indexRes = initialIndexRes;
 
-    if (!alreadyReady) {
+    if (!alreadyReady && !loaderDismissedToHome) {
       setLoaderProgressPercent(100);
       setLoaderStatus("Indexing 14,139 cards…", "Almost ready…");
 
@@ -559,7 +581,7 @@ export function mountAppWithPreloadedIndex(
       );
     }
 
-    if (pendingOpenShortcutsOnMount) {
+    if (pendingOpenShortcutsOnMount && !loaderDismissedToHome) {
       pendingOpenShortcutsOnMount = false;
       storageCache.setPendingOpenShortcutsModal(true);
     }
@@ -573,11 +595,13 @@ export function mountAppWithPreloadedIndex(
           decodeErr,
         );
         indexTelemetryPromise = null;
-        setLoaderVisualState("loading");
-        setLoaderStatus(
-          "Refreshing card database…",
-          "Downloading updated card list…",
-        );
+        if (!loaderDismissedToHome) {
+          setLoaderVisualState("loading");
+          setLoaderStatus(
+            "Refreshing card database…",
+            "Downloading updated card list…",
+          );
+        }
         indexRes = await loadIndexBinWithCache({
           forceRefresh: true,
           priority: "high",
@@ -587,6 +611,9 @@ export function mountAppWithPreloadedIndex(
         throw decodeErr;
       }
     }
+
+    const wasDismissedToHome = loaderDismissedToHome;
+    loaderDismissedToHome = false;
 
     appMounted = true;
     document.documentElement.dataset.appMounted = "true";
@@ -606,7 +633,7 @@ export function mountAppWithPreloadedIndex(
     if (window.location.pathname === "/browse") {
       storageCache.focusExplorerSearchInput();
     }
-    if (pendingOpenShortcutsOnMount) {
+    if (pendingOpenShortcutsOnMount && !wasDismissedToHome) {
       pendingOpenShortcutsOnMount = false;
       const openBtn = document.getElementById("open-shortcuts-btn");
       if (openBtn instanceof HTMLElement) {
@@ -623,6 +650,10 @@ export function mountAppWithPreloadedIndex(
           ? err.message
           : "Please check your connection and try again.";
       console.error("[YGOCardCompiler] Boot failed:", err);
+      if (loaderDismissedToHome && isHomePath(window.location.pathname)) {
+        loaderDismissedToHome = false;
+        return;
+      }
       setLoaderVisualState("error", msg);
     })
     .finally(() => {
@@ -633,6 +664,31 @@ export function mountAppWithPreloadedIndex(
 
   inflightMountPromise = promise;
   return promise;
+}
+
+export function dismissLoaderToHome(
+  options: { fromPopstate?: boolean } = {},
+): void {
+  if (appMounted) {
+    setLoaderVisualState("hidden");
+    return;
+  }
+
+  if (!isHomePath(window.location.pathname) && !options.fromPopstate) {
+    window.history.replaceState(null, "", "/");
+  }
+
+  pendingOpenShortcutsOnMount = false;
+  loaderDismissedToHome = true;
+
+  // Blur before returning to Home so focus cannot bounce onto
+  // `#boot-search-input` and immediately reopen `/browse`.
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+
+  setLoaderVisualState("hidden");
+  setStaticHomeElementsVisible(true);
 }
 
 export function navigateFromStaticHome(href: string): void {
@@ -648,14 +704,20 @@ export function navigateFromStaticHome(href: string): void {
     if (window.location.pathname !== "/" || window.location.search) {
       window.history.pushState(null, "", "/");
     }
+    pendingOpenShortcutsOnMount = false;
+    loaderDismissedToHome = Boolean(inflightMountPromise);
     setStaticHomeElementsVisible(true);
     setLoaderVisualState("hidden");
     window.scrollTo(0, 0);
     return;
   }
 
-  window.history.pushState(null, "", `${parsed.pathname}${parsed.search}`);
-  setStaticHomeElementsVisible(false);
+  const cameFromStaticHome = document.documentElement.dataset.boot === "home";
+  const nextHref = `${parsed.pathname}${parsed.search}`;
+  window.history.pushState(null, "", nextHref);
+  if (!cameFromStaticHome) {
+    setStaticHomeElementsVisible(false);
+  }
   void mountAppWithPreloadedIndex();
 }
 
@@ -734,6 +796,16 @@ function wireBootTopbarAndHomeLinks(): void {
     if (appMounted || event.defaultPrevented) {
       return;
     }
+    const loaderState = getLoaderElements().root?.dataset.state;
+    const loaderKeyAction = resolveLoaderKeyAction(event, loaderState);
+    if (loaderKeyAction === "dismiss-loader") {
+      event.preventDefault();
+      dismissLoaderToHome();
+      return;
+    }
+    if (loaderKeyAction === "block-shortcuts") {
+      return;
+    }
     const action = resolveStaticHomeShortcut(event, document.activeElement);
     if (action === "open-browse") {
       event.preventDefault();
@@ -777,8 +849,7 @@ function wireBootTopbarAndHomeLinks(): void {
     }
     const mode = resolveBootMode(window.location.pathname);
     if (mode === "home") {
-      setStaticHomeElementsVisible(true);
-      setLoaderVisualState("hidden");
+      dismissLoaderToHome({ fromPopstate: true });
     } else {
       setStaticHomeElementsVisible(false);
       void mountAppWithPreloadedIndex();
@@ -998,19 +1069,39 @@ function initHomePictureFallbacks(): void {
   }
 }
 
-function wireLoaderRetryHandler(): void {
-  const { retryBtn } = getLoaderElements();
-  if (!retryBtn) {
-    return;
+function wireLoaderControls(): void {
+  const { root, retryBtn, homeLink } = getLoaderElements();
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => {
+      void mountAppWithPreloadedIndex({ forceRefresh: true });
+    });
   }
-  retryBtn.addEventListener("click", () => {
-    void mountAppWithPreloadedIndex({ forceRefresh: true });
-  });
+  if (homeLink) {
+    homeLink.addEventListener("click", (event) => {
+      if (!shouldInterceptLinkClick(event)) {
+        return;
+      }
+      event.preventDefault();
+      dismissLoaderToHome();
+    });
+  }
+  if (root) {
+    root.addEventListener("click", (event) => {
+      if (
+        shouldDismissLoaderOnBackdropClick(
+          event.target === root,
+          root.dataset.state,
+        )
+      ) {
+        dismissLoaderToHome();
+      }
+    });
+  }
 }
 
 function bootstrapApp(): void {
   try {
-    wireLoaderRetryHandler();
+    wireLoaderControls();
     wireBootTopbarAndHomeLinks();
     if (document.documentElement.dataset.homeTheme) {
       ensureHomeThemeApplied();
@@ -1026,6 +1117,7 @@ function bootstrapApp(): void {
       startBackgroundPreload,
       mountAppWithPreloadedIndex,
       navigateFromStaticHome,
+      dismissLoaderToHome,
     };
 
     const bootMode = resolveBootMode(window.location.pathname);

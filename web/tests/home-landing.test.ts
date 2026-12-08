@@ -40,6 +40,8 @@ import {
   type PictureImgLike,
   type PictureSourceLike,
   resolveBootMode,
+  resolveLoaderKeyAction,
+  shouldDismissLoaderOnBackdropClick,
   shouldInterceptLinkClick,
 } from "../src/home-bridge.ts";
 import {
@@ -527,6 +529,38 @@ describe("home-bridge routing helpers", () => {
     );
   });
 
+  it("allows clicking outside or pressing Escape to dismiss #app-loader back to Home", () => {
+    assert.equal(
+      resolveLoaderKeyAction({ key: "Escape" }, "loading"),
+      "dismiss-loader",
+    );
+    assert.equal(
+      resolveLoaderKeyAction({ key: "Escape" }, "error"),
+      "dismiss-loader",
+    );
+    assert.equal(
+      resolveLoaderKeyAction({ key: "Escape", ctrlKey: true }, "loading"),
+      "block-shortcuts",
+    );
+    assert.equal(
+      resolveLoaderKeyAction({ key: "/" }, "loading"),
+      "block-shortcuts",
+    );
+    assert.equal(
+      resolveLoaderKeyAction({ key: "Escape" }, "hidden"),
+      "passthrough",
+    );
+    assert.equal(
+      resolveLoaderKeyAction({ key: "/" }, undefined),
+      "passthrough",
+    );
+
+    assert.equal(shouldDismissLoaderOnBackdropClick(true, "loading"), true);
+    assert.equal(shouldDismissLoaderOnBackdropClick(false, "loading"), false);
+    assert.equal(shouldDismissLoaderOnBackdropClick(true, "error"), false);
+    assert.equal(shouldDismissLoaderOnBackdropClick(true, "hidden"), false);
+  });
+
   it("only intercepts unmodified primary left clicks", () => {
     const base = {
       defaultPrevented: false,
@@ -910,6 +944,16 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
         mainTs.includes('searchInput.addEventListener("click"') &&
         mainTs.includes("bootTopbar.remove()"),
       "main.ts must open /browse on #boot-search-input mousedown/click and remove #boot-topbar once Dioxus mounts",
+    );
+  });
+
+  it("lets users click outside #app-loader or press Escape to return to Home while loading continues in the background", () => {
+    assert.ok(
+      mainTs.includes("export function dismissLoaderToHome") &&
+        mainTs.includes("resolveLoaderKeyAction") &&
+        mainTs.includes("shouldDismissLoaderOnBackdropClick") &&
+        mainTs.includes('els.root.dataset.backdrop = "home"'),
+      "main.ts must wire backdrop click + Escape dismissal back to Home with translucent home backdrop",
     );
   });
 

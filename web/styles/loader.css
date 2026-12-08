@@ -37,6 +37,13 @@
   }
 
   &[data-state="loading"] {
+    cursor: pointer;
+
+    &[data-backdrop="home"] {
+      background: rgba(7, 10, 18, 0.74);
+      backdrop-filter: blur(8px);
+    }
+
     & .app-loader-card {
       animation: app-loader-reveal 180ms ease-out 120ms backwards;
     }
@@ -71,6 +78,7 @@
   border: 1px solid rgba(99, 102, 241, 0.35);
   box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.65);
   text-align: center;
+  cursor: default;
 
   & :is(p, h2) {
     margin: 0;

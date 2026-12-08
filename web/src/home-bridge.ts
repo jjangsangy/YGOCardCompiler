@@ -76,6 +76,39 @@ export function resolveStaticHomeShortcut(
   return null;
 }
 
+export type LoaderKeyAction = "dismiss-loader" | "block-shortcuts" | "passthrough";
+
+/**
+ * Resolves keyboard handling while `#app-loader` is visible (`loading` or `error`),
+ * allowing `Escape` to return cleanly to Home and blocking static-home shortcuts
+ * from firing behind the overlay.
+ */
+export function resolveLoaderKeyAction(
+  event: KeyEventLike,
+  loaderState: string | undefined,
+): LoaderKeyAction {
+  if (loaderState !== "loading" && loaderState !== "error") {
+    return "passthrough";
+  }
+  if (
+    !event.defaultPrevented &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    event.key === "Escape"
+  ) {
+    return "dismiss-loader";
+  }
+  return "block-shortcuts";
+}
+
+export function shouldDismissLoaderOnBackdropClick(
+  isBackdropTarget: boolean,
+  loaderState: string | undefined,
+): boolean {
+  return isBackdropTarget && loaderState === "loading";
+}
+
 export function buildBrowseSearchUrl(rawQuery: string): string {
   const trimmed = rawQuery.trim();
   if (!trimmed) {

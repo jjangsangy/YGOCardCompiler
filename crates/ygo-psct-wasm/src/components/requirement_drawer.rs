@@ -3057,6 +3057,94 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn mobile_touch_inputs_enforce_16px_zoom_protection() {
+        let styles_raw = include_str!("../../../../web/styles.css");
+        let shell_raw = include_str!("../../../../web/styles/shell.css");
+
+        let styles_clean = strip_css_comments(styles_raw);
+        let mut style_rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&styles_clean, None, &mut style_rules);
+
+        let shell_clean = strip_css_comments(shell_raw);
+        let mut shell_rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&shell_clean, None, &mut shell_rules);
+
+        let coarse_media = Some("(hover: none) and (pointer: coarse)");
+        let coarse_landscape_media =
+            Some("(hover: none) and (pointer: coarse) and (max-height: 520px)");
+
+        for sel in [
+            ".similar-search-wrap > .similar-search-input",
+            ".similar-cards-toolbar .similar-search-input",
+            "#view-corpus .overlay-pagination-toolbar .similar-search-input",
+            "#expanded-section-dialog .overlay-pagination-toolbar .similar-search-input",
+            ".mdm-archetype-input",
+            ".mdm-stat-input",
+            ".mdm-range-input",
+            ".custom-form input",
+            ".bootcamp-hub-search-input",
+            ".bootcamp-glossary-search-input",
+        ] {
+            let fs = find_rule_prop(&style_rules, coarse_media, sel, "font-size");
+            assert_eq!(
+                fs,
+                Some("16px"),
+                "styles.css must set font-size: 16px on `{sel}` under @media (hover: none) and (pointer: coarse) to prevent iOS Safari input auto-zoom"
+            );
+        }
+
+        for sel in [
+            ".similar-search-wrap > .similar-search-input",
+            ".similar-cards-toolbar .similar-search-input",
+            "#view-corpus .overlay-pagination-toolbar .similar-search-input",
+            "#expanded-section-dialog .overlay-pagination-toolbar .similar-search-input",
+        ] {
+            let fs = find_rule_prop(&style_rules, coarse_landscape_media, sel, "font-size");
+            assert_eq!(
+                fs,
+                Some("16px"),
+                "styles.css must preserve font-size: 16px on `{sel}` under coarse landscape media"
+            );
+        }
+
+        // Coarse touch zoom protection must appear after the compact width/height breakpoints in styles.css
+        let idx_480 = styles_raw
+            .rfind("@media (max-width: 480px)")
+            .expect("@media (max-width: 480px) must exist");
+        let idx_640_520 = styles_raw
+            .rfind("@media (max-width: 640px) and (max-height: 520px)")
+            .expect("@media (max-width: 640px) and (max-height: 520px) must exist");
+        let idx_coarse = styles_raw
+            .rfind("@media (hover: none) and (pointer: coarse) {")
+            .expect("@media (hover: none) and (pointer: coarse) block must exist");
+        assert!(
+            idx_coarse > idx_480 && idx_coarse > idx_640_520,
+            "@media (hover: none) and (pointer: coarse) must appear after compact mobile breakpoints in styles.css"
+        );
+
+        assert_eq!(
+            find_rule_prop(
+                &shell_rules,
+                coarse_media,
+                ".topbar-search-cluster .search-row input",
+                "font-size",
+            ),
+            Some("16px"),
+            "shell.css must set font-size: 16px on topbar search input under coarse touch media"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &shell_rules,
+                coarse_landscape_media,
+                ".topbar-search-cluster .search-row input",
+                "font-size",
+            ),
+            Some("16px"),
+            "shell.css must preserve font-size: 16px on topbar search input under coarse landscape media"
+        );
+    }
+
     #[derive(Debug)]
     pub(crate) struct ParsedCssRule<'a> {
         pub(crate) media: Option<&'a str>,

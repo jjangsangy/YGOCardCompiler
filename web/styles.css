@@ -21601,3 +21601,94 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     padding: 0.45rem 0.4rem 1.75rem;
   }
 }
+
+/* Prevent iOS Safari focus auto-zoom (< 16px input font-size) on coarse touch devices
+   while preserving user pinch-to-zoom accessibility in web/index.html. */
+@media (hover: none) and (pointer: coarse) {
+  .similar-search-wrap > .similar-search-input,
+  .similar-cards-toolbar .similar-search-input,
+  #view-corpus .overlay-pagination-toolbar .similar-search-input,
+  #expanded-section-dialog .overlay-pagination-toolbar .similar-search-input {
+    font-size: 16px;
+    line-height: 1.25;
+    height: 32px;
+    min-height: 32px;
+    padding: 0.2rem 0.48rem;
+  }
+
+  .similar-cards-toolbar .similar-search-input::placeholder {
+    font-size: 0.78rem;
+  }
+
+  .similar-cards-toolbar .similar-search-clear,
+  .similar-cards-toolbar .mdm-filter-toggle-btn,
+  .similar-cards-toolbar .mdm-reset-chip,
+  #view-corpus .overlay-pagination-toolbar .mdm-filter-toggle-btn,
+  #view-corpus .overlay-pagination-toolbar .mdm-reset-chip,
+  #expanded-section-dialog .overlay-pagination-toolbar .mdm-filter-toggle-btn,
+  #expanded-section-dialog .overlay-pagination-toolbar .mdm-reset-chip {
+    height: 32px;
+    min-height: 32px;
+  }
+
+  .mdm-archetype-combobox-field {
+    min-height: 30px;
+  }
+
+  .mdm-archetype-input,
+  .mdm-archetype-input.active-control {
+    font-size: 16px;
+    height: 26px;
+    min-height: 26px;
+  }
+
+  .mdm-archetype-input::placeholder {
+    font-size: 0.76rem;
+  }
+
+  .mdm-stat-input,
+  .mdm-range-input {
+    font-size: 16px;
+    width: 58px;
+    min-width: 54px;
+    max-width: 66px;
+    height: 28px;
+    min-height: 28px;
+  }
+
+  .mdm-stat-input::placeholder,
+  .mdm-range-input::placeholder {
+    font-size: 0.72rem;
+  }
+
+  .custom-form input,
+  .custom-form select,
+  .custom-form textarea,
+  .bootcamp-hub-search-input,
+  .bootcamp-glossary-search-input {
+    font-size: 16px;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) and (max-height: 520px) {
+  .similar-search-wrap > .similar-search-input,
+  .similar-cards-toolbar .similar-search-input,
+  #view-corpus .overlay-pagination-toolbar .similar-search-input,
+  #expanded-section-dialog .overlay-pagination-toolbar .similar-search-input {
+    font-size: 16px;
+    height: 28px;
+    min-height: 28px;
+    padding: 0.12rem 0.4rem;
+  }
+
+  .similar-cards-toolbar .similar-search-clear,
+  .similar-cards-toolbar .mdm-filter-toggle-btn,
+  .similar-cards-toolbar .mdm-reset-chip,
+  #view-corpus .overlay-pagination-toolbar .mdm-filter-toggle-btn,
+  #view-corpus .overlay-pagination-toolbar .mdm-reset-chip,
+  #expanded-section-dialog .overlay-pagination-toolbar .mdm-filter-toggle-btn,
+  #expanded-section-dialog .overlay-pagination-toolbar .mdm-reset-chip {
+    height: 28px;
+    min-height: 28px;
+  }
+}

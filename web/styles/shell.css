@@ -466,3 +466,22 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
     min-width: 72px;
   }
 }
+
+/* Prevent iOS Safari focus auto-zoom on coarse touch devices while keeping pinch-to-zoom enabled */
+@media (hover: none) and (pointer: coarse) {
+  .topbar-search-cluster .search-row input {
+    font-size: 16px;
+  }
+
+  .topbar-search-cluster .search-row input::placeholder {
+    font-size: 0.8rem;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) and (max-height: 520px) {
+  .topbar-search-cluster .search-row input {
+    height: 30px;
+    padding: 0.16rem 0.52rem;
+    font-size: 16px;
+  }
+}

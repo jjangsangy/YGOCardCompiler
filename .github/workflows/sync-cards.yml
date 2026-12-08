@@ -62,7 +62,7 @@ jobs:
           wasm-opt --version
 
       - name: Restore cached card manifest (for incremental diffs & release dates)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: web/public/data/manifest.json
           key: cards-manifest-${{ github.run_id }}
@@ -87,7 +87,7 @@ jobs:
 
       - name: Save updated card manifest to Actions cache
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: web/public/data/manifest.json
           key: cards-manifest-${{ github.run_id }}
@@ -147,7 +147,7 @@ jobs:
 
       - name: Upload weekly card data artifact
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: weekly-card-data
           path: target/weekly-card-data

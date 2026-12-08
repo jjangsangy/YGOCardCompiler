@@ -37,6 +37,7 @@ import {
   readShortcutDomFlags,
   registerHoverCallbacks,
   resolveHoverHorizontalBounds,
+  S10_PRELOAD_ASSETS,
 } from "../src/storage-cache.ts";
 
 function makeRect(
@@ -2712,6 +2713,45 @@ describe("PSCT card-effect & SVG lore box CSS hover/active cascade invariants", 
     assert.ok(
       timingGuideActive.index > timingGuideHover.index,
       ".timing-guide-item.conj-row-active must appear after the hover rule",
+    );
+  });
+});
+
+describe("Series-10 static card frame & orb preload and Service Worker cache invariants", () => {
+  it("lists every existing /s10/ frame, orb, star, bracket, and property icon asset without broken paths and caches /s10/ in sw.js", () => {
+    const publicDir = fileURLToPath(new URL("../public", import.meta.url));
+    const swText = fs.readFileSync(
+      fileURLToPath(new URL("../public/sw.js", import.meta.url)),
+      "utf8",
+    );
+
+    assert.ok(S10_PRELOAD_ASSETS.length >= 37);
+    const seen = new Set<string>();
+    for (const assetPath of S10_PRELOAD_ASSETS) {
+      assert.equal(
+        assetPath.startsWith("/s10/"),
+        true,
+        `expected /s10/ prefix on ${assetPath}`,
+      );
+      assert.equal(
+        seen.has(assetPath),
+        false,
+        `duplicate asset in S10_PRELOAD_ASSETS: ${assetPath}`,
+      );
+      seen.add(assetPath);
+      const diskPath = `${publicDir}${assetPath}`;
+      assert.equal(
+        fs.existsSync(diskPath),
+        true,
+        `missing Series-10 asset on disk: ${diskPath}`,
+      );
+    }
+
+    assert.equal(
+      swText.includes("ygo-s10-assets-v1") &&
+        swText.includes('parsedUrl.pathname.startsWith("/s10/")'),
+      true,
+      "sw.js must cache same-origin /s10/ static card assets",
     );
   });
 });

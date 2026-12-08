@@ -2976,22 +2976,28 @@ fn WorkspaceRouteContent(
                                 span { class: "card-frame-tag frame-tag-{active_frame_lower}", "{active_frame_tag}" }
                                 {render_master_duel_overview_badge(current_card.id, current_meta_flags, MdRaritySurface::Hero)}
                                 span { class: "hero-stat-pill",
-                                    img {
-                                        class: "ui-attribute-orb-badge",
-                                        src: "{active_orb_url}",
-                                        alt: "Attribute Orb",
-                                        width: "20",
-                                        height: "20",
-                                    }
-                                    if let Some((prop_name, _prop_sym, prop_icon_url)) = active_prop_badge {
+                                    for orb_src in [active_orb_url] {
                                         img {
-                                            class: "ui-property-icon-badge",
-                                            "data-property-icon": "{prop_name}",
-                                            src: "{prop_icon_url}",
-                                            alt: "{prop_name}",
-                                            title: "{prop_name} Icon",
+                                            key: "hero-orb-{orb_src}",
+                                            class: "ui-attribute-orb-badge",
+                                            src: "{orb_src}",
+                                            alt: "Attribute Orb",
                                             width: "20",
                                             height: "20",
+                                        }
+                                    }
+                                    if let Some((prop_name, _prop_sym, prop_icon_url)) = active_prop_badge {
+                                        for prop_src in [prop_icon_url] {
+                                            img {
+                                                key: "hero-prop-{prop_src}",
+                                                class: "ui-property-icon-badge",
+                                                "data-property-icon": "{prop_name}",
+                                                src: "{prop_src}",
+                                                alt: "{prop_name}",
+                                                title: "{prop_name} Icon",
+                                                width: "20",
+                                                height: "20",
+                                            }
                                         }
                                     }
                                     span { "{active_card_subtitle}" }

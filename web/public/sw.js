@@ -1,4 +1,5 @@
 const CLIENT_ART_CACHE_NAME = "ygo-ygoprodeck-artwork-v1";
+const S10_ASSET_CACHE_NAME = "ygo-s10-assets-v1";
 
 const swTelemetry = {
   interceptedSlices: 0,
@@ -54,7 +55,8 @@ self.addEventListener("activate", (event) => {
             .filter(
               (k) =>
                 (k.startsWith("ygo-art-") && k !== CLIENT_ART_CACHE_NAME) ||
-                k.startsWith("ygo-frames-"),
+                k.startsWith("ygo-frames-") ||
+                (k.startsWith("ygo-s10-assets-") && k !== S10_ASSET_CACHE_NAME),
             )
             .map((k) => caches.delete(k)),
         );
@@ -123,6 +125,27 @@ async function handleYgoProDeckArtworkRequest(request) {
   return networkResponse.clone();
 }
 
+async function handleSeries10AssetRequest(request) {
+  try {
+    const cache = await caches.open(S10_ASSET_CACHE_NAME);
+    const cached = await cache.match(request);
+    if (cached?.ok) {
+      return cached;
+    }
+    const response = await fetch(request);
+    if (response?.ok) {
+      try {
+        await cache.put(request, response.clone());
+      } catch {
+        // Ignore cache write quota errors
+      }
+    }
+    return response;
+  } catch {
+    return fetch(request);
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -136,6 +159,11 @@ self.addEventListener("fetch", (event) => {
 
   if (parsedUrl.hostname === "images.ygoprodeck.com") {
     event.respondWith(handleYgoProDeckArtworkRequest(req));
+  } else if (
+    parsedUrl.origin === self.location.origin &&
+    parsedUrl.pathname.startsWith("/s10/")
+  ) {
+    event.respondWith(handleSeries10AssetRequest(req));
   }
 });
 

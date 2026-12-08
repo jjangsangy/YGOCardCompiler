@@ -371,6 +371,11 @@ pub fn CardSvgView(
     let title_clip_url = format!("url(#{svg_id_prefix}title-clip-{})", card.id);
     let shimmer_grad_id = format!("{svg_id_prefix}art-shimmer-grad-{}", card.id);
     let shimmer_grad_url = format!("url(#{svg_id_prefix}art-shimmer-grad-{})", card.id);
+    let frame_grad_id = format!(
+        "{svg_id_prefix}frame-fallback-grad-{}-{}",
+        style.frame_variant, card.id
+    );
+    let frame_grad_url = format!("url(#{frame_grad_id})");
 
     let (pend_indexed, monster_indexed) = if is_hover_preview {
         (Vec::new(), Vec::new())
@@ -566,28 +571,121 @@ pub fn CardSvgView(
                         "stop-opacity": "0.0",
                     }
                 }
+                linearGradient {
+                    id: "{frame_grad_id}",
+                    x1: "0%",
+                    y1: "0%",
+                    x2: "0%",
+                    y2: "100%",
+                    if style.is_pendulum {
+                        stop {
+                            offset: "0%",
+                            "stop-color": "{style.primary_hex}",
+                        }
+                        stop {
+                            offset: "52%",
+                            "stop-color": "{style.primary_hex}",
+                        }
+                        stop {
+                            offset: "64%",
+                            "stop-color": "{style.secondary_hex}",
+                        }
+                        stop {
+                            offset: "100%",
+                            "stop-color": "{style.secondary_hex}",
+                        }
+                    } else {
+                        stop {
+                            offset: "0%",
+                            "stop-color": "{style.marble_highlight_hex}",
+                        }
+                        stop {
+                            offset: "45%",
+                            "stop-color": "{style.primary_hex}",
+                        }
+                        stop {
+                            offset: "100%",
+                            "stop-color": "{style.secondary_hex}",
+                        }
+                    }
+                }
             }
 
-            // 1. Authentic alixsep/yugilife Series-10 Card Frame Template (`813x1185`)
-            image {
-                class: "ygo-frame-template-image",
-                href: "{style.frame_asset_url}",
-                x: "0",
-                y: "0",
-                width: "813",
-                height: "1185",
-                "preserveAspectRatio": "none",
+            // 1. Instant Series-10 vector frame backdrop behind the WebP template so cold loads
+            //    and first-visit frame switches never expose a transparent void or unreadable ink.
+            g {
+                class: "ygo-frame-fallback",
+                "aria-hidden": "true",
+                rect {
+                    x: "0",
+                    y: "0",
+                    width: "813",
+                    height: "1185",
+                    fill: "{style.border_hex}",
+                }
+                rect {
+                    x: "28",
+                    y: "28",
+                    width: "757",
+                    height: "1129",
+                    fill: "{frame_grad_url}",
+                }
+                rect {
+                    x: "44",
+                    y: "46",
+                    width: "725",
+                    height: "94",
+                    rx: "4",
+                    fill: "{style.primary_hex}",
+                    stroke: "rgba(0, 0, 0, 0.32)",
+                    "stroke-width": "3",
+                }
+                rect {
+                    x: "{art.x - 6}",
+                    y: "{art.y - 6}",
+                    width: "{art.width + 12}",
+                    height: "{art.height + 12}",
+                    fill: "#141824",
+                }
+                rect {
+                    x: "48",
+                    y: "878",
+                    width: "717",
+                    height: "236",
+                    fill: "{style.lore_bg_hex}",
+                    stroke: "{style.marble_shadow_hex}",
+                    "stroke-width": "3",
+                }
+            }
+
+            // 1b. Authentic alixsep/yugilife Series-10 Card Frame Template (`813x1185`), keyed by
+            //     asset URL so switching frame types remounts `<image>` instead of retaining the
+            //     previous card's decoded frame bitmap while the new WebP downloads.
+            for frame_href in [style.frame_asset_url] {
+                image {
+                    key: "frame-{frame_href}",
+                    class: "ygo-frame-template-image",
+                    href: "{frame_href}",
+                    x: "0",
+                    y: "0",
+                    width: "813",
+                    height: "1185",
+                    "preserveAspectRatio": "none",
+                }
             }
 
             // 2. Authentic Series-10 Attribute / Spell / Trap Sphere Orb (`x=678, y=55, width=76, height=76`)
-            image {
-                class: "ygo-attribute-orb-image",
-                "data-attribute": "{layout.orb.label}",
-                href: "{layout.orb.orb_asset_url}",
-                x: "678",
-                y: "55",
-                width: "76",
-                height: "76",
+            for orb_href in [layout.orb.orb_asset_url] {
+                image {
+                    key: "orb-{orb_href}",
+                    class: "ygo-attribute-orb-image",
+                    "data-attribute": "{layout.orb.label}",
+                    href: "{orb_href}",
+                    x: "678",
+                    y: "55",
+                    width: "76",
+                    height: "76",
+                }
             }
 
             // 3. Matrix Regular Small Caps Title Typography (`x=60..664, y=54..133`)
@@ -635,23 +733,29 @@ pub fn CardSvgView(
                             class: "ygo-spell-trap-bracket",
                             "data-property": "{layout.spell_trap_property.unwrap_or(\"\")}",
                             "data-property-name": "{prop_name}",
-                            image {
-                                class: "ygo-bracket-strip-image",
-                                href: "{bracket.bracket_asset_url}",
-                                x: "400",
-                                y: "140",
-                                width: "348",
-                                height: "56",
+                            for bracket_href in [bracket.bracket_asset_url] {
+                                image {
+                                    key: "bracket-{bracket_href}",
+                                    class: "ygo-bracket-strip-image",
+                                    href: "{bracket_href}",
+                                    x: "400",
+                                    y: "140",
+                                    width: "348",
+                                    height: "56",
+                                }
                             }
                             if let Some(icon_url) = bracket.property_icon_asset_url {
-                                image {
-                                    class: "ygo-property-badge",
-                                    "data-property-name": "{prop_name}",
-                                    href: "{icon_url}",
-                                    x: "667",
-                                    y: "148",
-                                    width: "44",
-                                    height: "44",
+                                for icon_href in [icon_url] {
+                                    image {
+                                        key: "prop-icon-{icon_href}",
+                                        class: "ygo-property-badge",
+                                        "data-property-name": "{prop_name}",
+                                        href: "{icon_href}",
+                                        x: "667",
+                                        y: "148",
+                                        width: "44",
+                                        height: "44",
+                                    }
                                 }
                             }
                         }
@@ -660,7 +764,7 @@ pub fn CardSvgView(
             } else {
                 for star in layout.stars {
                     image {
-                        key: "star-{star.index}",
+                        key: "star-{star.star_asset_url}-{star.index}",
                         class: "ygo-star-orb-image",
                         "data-star-index": "{star.index}",
                         href: "{star.star_asset_url}",
@@ -673,23 +777,26 @@ pub fn CardSvgView(
             }
 
             // 5. Cropped Card Artwork from images.ygoprodeck.com inside 3D Metallic Bevel Frame
-            image {
-                class: "ygo-card-artwork-image",
-                href: "{initial_art_href}",
-                "data-artwork-url": "{data_art_url}",
-                "data-fallback-src": "{placeholder_url}",
-                "data-card-id": "{card.id}",
-                "data-loaded-artwork-url": "{loaded_art_url}",
-                "data-loaded-card-id": "{loaded_card_id}",
-                "data-artwork-state": "{initial_art_state}",
-                "data-priority": "hero",
-                x: "{art.x}",
-                y: "{art.y}",
-                width: "{art.width}",
-                height: "{art.height}",
-                opacity: "1.0",
-                "preserveAspectRatio": "{art_preserve_aspect_ratio}",
-                "clip-path": "{clip_url}",
+            for art_card_id in [card.id] {
+                image {
+                    key: "art-img-{art_card_id}",
+                    class: "ygo-card-artwork-image",
+                    href: "{initial_art_href}",
+                    "data-artwork-url": "{data_art_url}",
+                    "data-fallback-src": "{placeholder_url}",
+                    "data-card-id": "{card.id}",
+                    "data-loaded-artwork-url": "{loaded_art_url}",
+                    "data-loaded-card-id": "{loaded_card_id}",
+                    "data-artwork-state": "{initial_art_state}",
+                    "data-priority": "hero",
+                    x: "{art.x}",
+                    y: "{art.y}",
+                    width: "{art.width}",
+                    height: "{art.height}",
+                    opacity: "1.0",
+                    "preserveAspectRatio": "{art_preserve_aspect_ratio}",
+                    "clip-path": "{clip_url}",
+                }
             }
             g {
                 class: "ygo-card-artwork-loading-overlay",
@@ -765,13 +872,16 @@ pub fn CardSvgView(
                             "data-active": "{arrow.active}",
                             style: if is_hover_preview { "" } else { "cursor: pointer;" },
                             onclick: move |_| on_toggle_link_marker.call(marker),
-                            image {
-                                class: "ygo-link-arrow-sprite",
-                                href: "{arrow_href}",
-                                x: "{arrow.img_x}",
-                                y: "{arrow.img_y}",
-                                width: "{arrow.img_w}",
-                                height: "{arrow.img_h}",
+                            for arrow_sprite_href in [arrow_href] {
+                                image {
+                                    key: "arrow-sprite-{arrow_sprite_href}",
+                                    class: "ygo-link-arrow-sprite",
+                                    href: "{arrow_sprite_href}",
+                                    x: "{arrow.img_x}",
+                                    y: "{arrow.img_y}",
+                                    width: "{arrow.img_w}",
+                                    height: "{arrow.img_h}",
+                                }
                             }
                             polygon {
                                 points: "{arrow.points}",
@@ -1820,5 +1930,143 @@ mod tests {
                 "CardSvgView (is_hover_preview={is_hover}) must define shimmer gradient #{expected_grad_id}"
             );
         }
+    }
+
+    #[test]
+    fn switching_card_frame_and_orb_remounts_svg_image_nodes_and_renders_vector_fallback() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::{ScopeId, VirtualDom};
+        use std::cell::RefCell;
+
+        type CardSwitcher = Rc<RefCell<Option<Signal<usize>>>>;
+
+        #[derive(Props, Clone)]
+        struct CardSwitchHarnessProps {
+            cards: Vec<(CardData, Rc<CardDocument>)>,
+            switcher: CardSwitcher,
+        }
+
+        impl PartialEq for CardSwitchHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.cards == other.cards && Rc::ptr_eq(&self.switcher, &other.switcher)
+            }
+        }
+
+        #[component]
+        fn CardSwitchHarness(props: CardSwitchHarnessProps) -> Element {
+            let active_idx = use_signal(|| 0usize);
+            *props.switcher.borrow_mut() = Some(active_idx);
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_conjunction = use_signal(|| None::<ConjunctionKind>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let empty_steps: Rc<[VisualStep]> = Rc::from([]);
+            let (card, doc) = &props.cards[active_idx()];
+            rsx! {
+                CardSvgView {
+                    card: card.clone(),
+                    document: Rc::clone(doc),
+                    visual_steps: empty_steps,
+                    art_url: Some(format!(
+                        "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg",
+                        card.id
+                    )),
+                    active_step_idx,
+                    active_step_range,
+                    active_conjunction,
+                    active_query,
+                    is_playing,
+                    on_toggle_link_marker: move |_| {},
+                }
+            }
+        }
+
+        let index = CardIndex::cached_corpus_index();
+        let imperm = index
+            .get_card(10045474)
+            .expect("Infinite Impermanence")
+            .clone();
+        let bewd = index
+            .get_card(89631139)
+            .expect("Blue-Eyes White Dragon")
+            .clone();
+        let dm = index.get_card(46986414).expect("Dark Magician").clone();
+        let cards = vec![
+            (imperm.clone(), Rc::new(compile_card(&imperm, Some(index)))),
+            (bewd.clone(), Rc::new(compile_card(&bewd, Some(index)))),
+            (dm.clone(), Rc::new(compile_card(&dm, Some(index)))),
+        ];
+        let switcher: CardSwitcher = Rc::new(RefCell::new(None));
+
+        let mut vdom = VirtualDom::new_with_props(
+            CardSwitchHarness,
+            CardSwitchHarnessProps {
+                cards,
+                switcher: Rc::clone(&switcher),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        assert_eq!(
+            dom.find_by_class(0, "ygo-frame-fallback").len(),
+            1,
+            "CardSvgView must render .ygo-frame-fallback behind the WebP frame template"
+        );
+        let trap_frame_node = dom.find_by_class(0, "ygo-frame-template-image")[0];
+        let trap_orb_node = dom.find_by_class(0, "ygo-attribute-orb-image")[0];
+        let trap_art_node = dom.find_by_class(0, "ygo-card-artwork-image")[0];
+
+        let switch_to = |vdom: &mut VirtualDom, dom: &mut TestDom, next_idx: usize| {
+            vdom.in_scope(ScopeId::ROOT, || {
+                if let Some(mut sig) = *switcher.borrow() {
+                    sig.set(next_idx);
+                }
+            });
+            vdom.render_immediate(dom);
+        };
+
+        // Switch from Trap (Infinite Impermanence) -> Normal LIGHT (Blue-Eyes White Dragon).
+        // All three `<image>` nodes must remount with fresh element IDs so the browser never
+        // keeps painting the Trap frame or Trap orb while Normal/LIGHT assets download.
+        switch_to(&mut vdom, &mut dom, 1);
+
+        let normal_frame_node = dom.find_by_class(0, "ygo-frame-template-image")[0];
+        let normal_orb_node = dom.find_by_class(0, "ygo-attribute-orb-image")[0];
+        let normal_art_node = dom.find_by_class(0, "ygo-card-artwork-image")[0];
+        assert_ne!(
+            trap_frame_node, normal_frame_node,
+            "switching from Trap to Normal must remount .ygo-frame-template-image"
+        );
+        assert_ne!(
+            trap_orb_node, normal_orb_node,
+            "switching from Trap orb to LIGHT orb must remount .ygo-attribute-orb-image"
+        );
+        assert_ne!(
+            trap_art_node, normal_art_node,
+            "switching card IDs must remount .ygo-card-artwork-image"
+        );
+
+        // Switch from Normal LIGHT (Blue-Eyes) -> Normal DARK (Dark Magician).
+        // Frame type is unchanged (Normal -> Normal), so the frame `<image>` stays mounted
+        // without unnecessary churn, while the orb (LIGHT -> DARK) and artwork remount.
+        switch_to(&mut vdom, &mut dom, 2);
+
+        let dm_frame_node = dom.find_by_class(0, "ygo-frame-template-image")[0];
+        let dm_orb_node = dom.find_by_class(0, "ygo-attribute-orb-image")[0];
+        let dm_art_node = dom.find_by_class(0, "ygo-card-artwork-image")[0];
+        assert_eq!(
+            normal_frame_node, dm_frame_node,
+            "switching between two Normal monsters keeps the same frame <image> mounted"
+        );
+        assert_ne!(
+            normal_orb_node, dm_orb_node,
+            "switching from LIGHT orb to DARK orb must remount .ygo-attribute-orb-image"
+        );
+        assert_ne!(
+            normal_art_node, dm_art_node,
+            "switching card IDs must remount .ygo-card-artwork-image"
+        );
     }
 }

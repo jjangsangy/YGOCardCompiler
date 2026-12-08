@@ -3698,6 +3698,76 @@ export function scheduleIdleTask(fn: () => void, timeoutMs = 2000): void {
   }
 }
 
+export const S10_PRELOAD_ASSETS: readonly string[] = [
+  // Primary card frame templates (ordered by corpus frequency)
+  "/s10/frame-effect.webp",
+  "/s10/frame-spell.webp",
+  "/s10/frame-trap.webp",
+  "/s10/frame-normal.webp",
+  "/s10/frame-fusion.webp",
+  "/s10/frame-synchro.webp",
+  "/s10/frame-xyz.webp",
+  "/s10/frame-link.webp",
+  "/s10/frame-ritual.webp",
+  "/s10/frame-pendulum-effect.webp",
+  "/s10/frame-pendulum-normal.webp",
+  "/s10/frame-pendulum-fusion.webp",
+  "/s10/frame-pendulum-synchro.webp",
+  "/s10/frame-pendulum-xyz.webp",
+  "/s10/frame-pendulum-ritual.webp",
+  "/s10/frame-token.webp",
+  // Attribute / Spell / Trap orbs
+  "/s10/orb-dark.svg",
+  "/s10/orb-light.svg",
+  "/s10/orb-earth.svg",
+  "/s10/orb-water.svg",
+  "/s10/orb-fire.svg",
+  "/s10/orb-wind.svg",
+  "/s10/orb-spell.svg",
+  "/s10/orb-trap.svg",
+  "/s10/orb-divine.svg",
+  // Stars, brackets, and property icons
+  "/s10/star-level.webp",
+  "/s10/star-rank.webp",
+  "/s10/bracket-spell-normal.svg",
+  "/s10/bracket-spell-icon.svg",
+  "/s10/bracket-trap-normal.svg",
+  "/s10/bracket-trap-icon.svg",
+  "/s10/icon-quickplay.webp",
+  "/s10/icon-continuous.webp",
+  "/s10/icon-counter.webp",
+  "/s10/icon-field.webp",
+  "/s10/icon-equip.webp",
+  "/s10/icon-ritual.webp",
+];
+
+let series10PreloadStarted = false;
+const retainedSeries10Images: HTMLImageElement[] = [];
+
+/**
+ * Warms and decodes static `/s10/` card frame, orb, star, and icon assets into
+ * the browser's image cache once the user enters any non-home app route so
+ * switching between cards of different frame types paints instantaneously.
+ */
+export function preloadSeries10Assets(): void {
+  if (
+    series10PreloadStarted ||
+    typeof window === "undefined" ||
+    typeof Image === "undefined"
+  ) {
+    return;
+  }
+  series10PreloadStarted = true;
+  scheduleIdleTask(() => {
+    for (const url of S10_PRELOAD_ASSETS) {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url;
+      retainedSeries10Images.push(img);
+    }
+  }, 600);
+}
+
 let lastSyncedHomeRoute: boolean | null = null;
 let spaNavigateCallback: ((path: string) => void) | null = null;
 
@@ -3727,6 +3797,10 @@ export function syncHomeLandingVisibility(isHome: boolean): void {
   const landing = document.getElementById("home-landing");
   if (landing) {
     landing.hidden = !isHome;
+  }
+
+  if (!isHome) {
+    preloadSeries10Assets();
   }
 
   if (isHome && lastSyncedHomeRoute === false) {

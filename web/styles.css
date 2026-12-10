@@ -21792,10 +21792,10 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 @media (max-width: 860px), (hover: none) and (pointer: coarse) {
   .explorer-search-clear {
     right: 0.2rem;
-    width: 1.75rem;
-    height: 1.75rem;
+    width: 1.45rem;
+    height: 1.45rem;
     padding: 0;
-    font-size: 0.66rem;
+    font-size: 0.82rem;
   }
 
   .explorer-search-clear-label {

@@ -1863,6 +1863,7 @@ pub fn AppShell() -> Element {
                         class: "similar-cards-toolbar overlay-pagination-toolbar",
                         "data-explorer-toolbar": "true",
                         div { class: "similar-search-wrap",
+                            div { class: "explorer-search-field",
                             input {
                                 r#type: "search",
                                 id: "explorer-search-input",
@@ -1990,6 +1991,35 @@ pub fn AppShell() -> Element {
                                         });
                                     }
                                 },
+                            }
+                            if !draft_q.is_empty() || !q.is_empty() {
+                                button {
+                                    r#type: "button",
+                                    id: "explorer-search-clear-btn",
+                                    class: "explorer-search-clear",
+                                    "data-explorer-search-clear": "true",
+                                    aria_label: "Clear card search",
+                                    title: "Clear search",
+                                    onclick: move |_| {
+                                        explorer_search_debounce.write().set_immediate("");
+                                        explorer_pagination_ctrl.write().reset(explorer_page_size);
+                                        save_browse_session_state("", 0, explorer_page_size, 0);
+                                        if router().current::<Route>().is_browse_open() {
+                                            nav.replace(Route::Browse {
+                                                q: String::new(),
+                                                page: 0,
+                                            });
+                                        }
+                                        focus_explorer_search_input();
+                                    },
+                                    span { class: "explorer-search-clear-label", "Clear" }
+                                    span {
+                                        class: "explorer-search-clear-icon",
+                                        "aria-hidden": "true",
+                                        "✕"
+                                    }
+                                }
+                            }
                             }
                             div { class: "mdm-sort-controls-wrap",
                                 select {

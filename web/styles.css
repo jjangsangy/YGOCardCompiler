@@ -6004,6 +6004,13 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     box-shadow 0.15s ease;
 }
 
+/* A dedicated clear control is rendered by the UI, so suppress the tiny native
+   WebKit cancel button to avoid a duplicate on desktop Safari. */
+.similar-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .similar-search-wrap > .similar-search-input {
   flex: 1 1 180px;
   min-width: 150px;
@@ -6013,6 +6020,57 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 .similar-search-input:focus {
   border-color: #38bdf8;
   box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
+}
+
+.explorer-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 180px;
+  min-width: 150px;
+}
+
+.explorer-search-field > .similar-search-input {
+  width: 100%;
+}
+
+.explorer-search-clear {
+  position: absolute;
+  top: 50%;
+  right: 0.28rem;
+  z-index: 1;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 1.6rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.explorer-search-clear-icon {
+  display: none;
+}
+
+.explorer-search-clear:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .explorer-search-clear:hover {
+    background: rgba(56, 189, 248, 0.26);
+    color: #ffffff;
+  }
 }
 
 .mdm-sort-controls-wrap {
@@ -9113,13 +9171,22 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     font-size: 0.72rem;
   }
 
+  .similar-cards-toolbar .explorer-search-field {
+    order: 1;
+    flex: 1 1 calc(100% - 140px);
+    min-width: 64px;
+  }
+
   .similar-cards-toolbar:has(.mdm-reset-chip) .similar-search-input,
+  .similar-cards-toolbar:has(.mdm-reset-chip) .explorer-search-field,
   .similar-cards-toolbar:has(.similar-search-clear) .similar-search-input {
     flex: 1 1 calc(100% - 210px);
   }
 
   .similar-cards-toolbar:has(.mdm-reset-chip):has(.similar-search-clear)
-    .similar-search-input {
+    .similar-search-input,
+  .similar-cards-toolbar:has(.mdm-reset-chip):has(.similar-search-clear)
+    .explorer-search-field {
     flex: 1 1 calc(100% - 265px);
   }
 
@@ -9375,6 +9442,13 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     min-width: 48px;
   }
 
+  #view-corpus .overlay-pagination-toolbar .explorer-search-field,
+  #expanded-section-dialog .overlay-pagination-toolbar .explorer-search-field {
+    order: 0;
+    flex: 1 1 70px;
+    min-width: 48px;
+  }
+
   #view-corpus .overlay-pagination-toolbar .mdm-facet-select.mdm-sort-select,
   #view-corpus .overlay-pagination-toolbar .mdm-sort-select,
   #expanded-section-dialog
@@ -9430,6 +9504,12 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     flex: 1 1 40px;
     padding: 0.1rem 0.28rem;
     font-size: 0.66rem;
+  }
+
+  #view-corpus .overlay-pagination-toolbar .explorer-search-field,
+  #expanded-section-dialog .overlay-pagination-toolbar .explorer-search-field {
+    min-width: 36px;
+    flex: 1 1 40px;
   }
 
   #view-corpus .overlay-pagination-toolbar .mdm-sort-dir-btn,
@@ -9895,13 +9975,22 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     font-size: 0.68rem;
   }
 
+  .similar-cards-toolbar .explorer-search-field {
+    order: 1;
+    flex: 1 1 calc(100% - 120px);
+    min-width: 54px;
+  }
+
   .similar-cards-toolbar:has(.mdm-reset-chip) .similar-search-input,
+  .similar-cards-toolbar:has(.mdm-reset-chip) .explorer-search-field,
   .similar-cards-toolbar:has(.similar-search-clear) .similar-search-input {
     flex: 1 1 calc(100% - 188px);
   }
 
   .similar-cards-toolbar:has(.mdm-reset-chip):has(.similar-search-clear)
-    .similar-search-input {
+    .similar-search-input,
+  .similar-cards-toolbar:has(.mdm-reset-chip):has(.similar-search-clear)
+    .explorer-search-field {
     flex: 1 1 calc(100% - 236px);
   }
 
@@ -21690,5 +21779,34 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   #expanded-section-dialog .overlay-pagination-toolbar .mdm-reset-chip {
     height: 28px;
     min-height: 28px;
+  }
+}
+
+/* The clear control sits inside the search field, so keep typed text clear of it
+   even when the compact/mobile padding rules above reset the input padding.
+   Desktop shows a "Clear" label; narrow or touch screens collapse to an icon. */
+.explorer-search-field > .similar-search-input {
+  padding-right: 3.6rem;
+}
+
+@media (max-width: 860px), (hover: none) and (pointer: coarse) {
+  .explorer-search-clear {
+    right: 0.2rem;
+    width: 1.75rem;
+    height: 1.75rem;
+    padding: 0;
+    font-size: 0.66rem;
+  }
+
+  .explorer-search-clear-label {
+    display: none;
+  }
+
+  .explorer-search-clear-icon {
+    display: inline;
+  }
+
+  .explorer-search-field > .similar-search-input {
+    padding-right: 2.3rem;
   }
 }

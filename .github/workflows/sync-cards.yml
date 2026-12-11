@@ -69,17 +69,17 @@ jobs:
           restore-keys: |
             cards-manifest-
 
-      - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
+      - name: Fetch latest ProjectIgnis BabelCDB (cards + release-*) & EDOPro strings.conf (Distribution + DeltaBagooska)
         run: |
           mkdir -p data
-          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb -o data/cards.cdb
           curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf -o data/strings.conf
           curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/DeltaBagooska/master/strings.conf -o data/strings-delta.conf
+          git clone --depth 1 https://github.com/ProjectIgnis/BabelCDB.git "$RUNNER_TEMP/babelcdb"
 
       - name: Run sync-assets CLI & Automated Parser Gate
         run: >
           cargo run --release --bin sync-assets --
-          --cdb data/cards.cdb
+          --cdb-dir "$RUNNER_TEMP/babelcdb"
           --strings-conf data/strings.conf
           --strings-delta data/strings-delta.conf
           --output-dir web/public/data

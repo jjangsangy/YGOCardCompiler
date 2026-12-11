@@ -1,7 +1,9 @@
 mod cdb;
 mod pack;
 
-pub use crate::cdb::{load_cards_from_cdb, load_cdb_aliases};
+pub use crate::cdb::{
+    load_cards_from_cdb, load_cards_from_cdbs, load_cdb_aliases, load_cdb_aliases_from_cdbs,
+};
 pub use crate::pack::{
     compute_card_content_hash, compute_synthetic_popularity_ranks,
     compute_synthetic_popularity_ranks_with_flags, diff_and_migrate_cards, ensure_ygo_misc_cache,
@@ -145,22 +147,56 @@ fn load_archetypes_from_sources(
     ))
 }
 
+/// Loads the card corpus from CDB inputs, or from `--cards-json` when no CDB
+/// inputs are given. `--cards-json` is an alternative corpus source and is not
+/// combined with CDB inputs.
 fn load_cards_from_sources(
-    cards_cdb_path: Option<&Path>,
+    cards_cdb_paths: &[PathBuf],
     cards_json_path: Option<&Path>,
 ) -> Result<Vec<CardData>, Box<dyn std::error::Error>> {
-    if let Some(cdb_path) = cards_cdb_path {
-        load_cards_from_cdb(cdb_path)
+    if !cards_cdb_paths.is_empty() {
+        load_cards_from_cdbs(cards_cdb_paths)
     } else if let Some(json_path) = cards_json_path {
         let raw = fs::read_to_string(json_path)
             .map_err(|e| format!("Failed to read cards JSON at {}: {e}", json_path.display()))?;
         Ok(serde_json::from_str(&raw)?)
     } else {
         Err(
-            "Missing card corpus input: pass --cdb <PATH> or --cards-json <PATH>, or place data/cards.cdb"
+            "Missing card corpus input: pass --cdb <PATH>, --cdb-dir <DIR>, or --cards-json <PATH>, or place data/cards.cdb"
                 .into(),
         )
     }
+}
+
+/// Discovers the deterministic `--cdb-dir` input set: `cards.cdb` plus every
+/// `release-*.cdb`, sorted by filename. Other `*.cdb` files (pre-release,
+/// rush/skills, goat, unofficial) are ignored.
+fn discover_cdb_dir(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let cards_path = dir.join("cards.cdb");
+    if !cards_path.is_file() {
+        return Err(format!(
+            "--cdb-dir {} is missing the required cards.cdb file",
+            dir.display()
+        )
+        .into());
+    }
+
+    let mut inputs = vec![cards_path];
+    let mut releases: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read --cdb-dir {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_release_cdb_filename(path))
+        .collect();
+    releases.sort();
+    inputs.extend(releases);
+    Ok(inputs)
+}
+
+fn is_release_cdb_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("release-") && name.ends_with(".cdb"))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -173,7 +209,8 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
     let mut output_dir = PathBuf::from("web/public/data");
     let mut strings_conf_path: Option<PathBuf> = None;
     let mut strings_delta_path: Option<PathBuf> = None;
-    let mut cards_cdb_path: Option<PathBuf> = None;
+    let mut cards_cdb_paths: Vec<PathBuf> = Vec::new();
+    let mut cards_cdb_dirs: Vec<PathBuf> = Vec::new();
     let mut cards_json_path: Option<PathBuf> = None;
     let mut art_dir: Option<PathBuf> = None;
     let mut summary_json_path: Option<PathBuf> = None;
@@ -196,7 +233,11 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
                 i += 2;
             }
             "--cdb" | "--cards-cdb" if i + 1 < args.len() => {
-                cards_cdb_path = Some(PathBuf::from(&args[i + 1]));
+                cards_cdb_paths.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--cdb-dir" if i + 1 < args.len() => {
+                cards_cdb_dirs.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--cards-json" if i + 1 < args.len() => {
@@ -228,9 +269,14 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
         art_dir = None;
     }
 
-    if cards_cdb_path.is_none() && cards_json_path.is_none() && Path::new("data/cards.cdb").exists()
+    for dir in &cards_cdb_dirs {
+        cards_cdb_paths.extend(discover_cdb_dir(dir)?);
+    }
+    if cards_cdb_paths.is_empty()
+        && cards_json_path.is_none()
+        && Path::new("data/cards.cdb").exists()
     {
-        cards_cdb_path = Some(PathBuf::from("data/cards.cdb"));
+        cards_cdb_paths.push(PathBuf::from("data/cards.cdb"));
     }
     if strings_conf_path.is_none() && Path::new("data/strings.conf").exists() {
         strings_conf_path = Some(PathBuf::from("data/strings.conf"));
@@ -271,7 +317,7 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
     let archetypes =
         load_archetypes_from_sources(strings_conf_path.as_deref(), strings_delta_path.as_deref())?;
 
-    let mut cards = load_cards_from_sources(cards_cdb_path.as_deref(), cards_json_path.as_deref())?;
+    let mut cards = load_cards_from_sources(&cards_cdb_paths, cards_json_path.as_deref())?;
 
     for card in &mut cards {
         if art_dir.is_none() {
@@ -283,13 +329,13 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
         }
     }
 
-    let cdb_aliases: HashMap<u32, u32> = if let Some(ref cdb_path) = cards_cdb_path {
-        load_cdb_aliases(cdb_path).unwrap_or_default()
-    } else {
+    let cdb_aliases: HashMap<u32, u32> = if cards_cdb_paths.is_empty() {
         HashMap::new()
+    } else {
+        load_cdb_aliases_from_cdbs(&cards_cdb_paths).unwrap_or_default()
     };
 
-    let allow_network = cards_cdb_path.is_some() && !force_offline;
+    let allow_network = !cards_cdb_paths.is_empty() && !force_offline;
     let diff = diff_and_migrate_cards(&mut cards, &mut manifest);
     sync_release_dates(
         &mut cards,
@@ -376,8 +422,9 @@ fn run_sync_assets_args(args: &[String]) -> Result<SyncRunSummary, Box<dyn std::
     }
 
     println!(
-        "sync-assets complete: {} cards, {} archetypes, {} added, {} updated, {} pre-release migrated, {} release dates, {} popularity ranks, {} artworks packed into {} chunk(s). Wrote {} ({} bytes).",
+        "sync-assets complete: {} cards from {} CDB input(s), {} archetypes, {} added, {} updated, {} pre-release migrated, {} release dates, {} popularity ranks, {} artworks packed into {} chunk(s). Wrote {} ({} bytes).",
         manifest.card_count,
+        cards_cdb_paths.len(),
         manifest.archetype_count,
         diff.added_ids.len(),
         diff.updated_ids.len(),
@@ -804,7 +851,7 @@ mod tests {
             .expect_err("missing strings.conf must error without falling back to demo archetypes");
         assert!(missing_arch_err.to_string().contains("strings.conf"));
 
-        let missing_cards_err = load_cards_from_sources(None, None).expect_err(
+        let missing_cards_err = load_cards_from_sources(&[], None).expect_err(
             "missing cards.cdb/cards.json must error without falling back to demo cards",
         );
         assert!(missing_cards_err.to_string().contains("cards.cdb"));
@@ -987,6 +1034,61 @@ mod tests {
         assert_eq!(summary3.updated_count, 0);
         let manifest_after = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
         assert_eq!(manifest_before, manifest_after);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cdb_dir_discovers_cards_and_release_files_and_ignores_other_cdbs() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ygo_cdb_dir_discovery_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        for name in [
+            "cards.cdb",
+            "release-betb.cdb",
+            "release-alin.cdb",
+            "prerelease-betb-en.cdb",
+            "cards-rush.cdb",
+            "cards-skills.cdb",
+            "cards-skills-unofficial.cdb",
+            "goat-entries.cdb",
+            "cards-unofficial.cdb",
+        ] {
+            fs::write(tmp_dir.join(name), b"").expect("write placeholder cdb");
+        }
+
+        let discovered = discover_cdb_dir(&tmp_dir).expect("discover cdb inputs");
+        let names: Vec<String> = discovered
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["cards.cdb", "release-alin.cdb", "release-betb.cdb"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cdb_dir_without_cards_cdb_errors() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ygo_cdb_dir_missing_cards_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        fs::write(tmp_dir.join("release-betb.cdb"), b"").expect("write release cdb");
+
+        let error = discover_cdb_dir(&tmp_dir).expect_err("missing cards.cdb must error");
+        assert!(
+            error.to_string().contains("cards.cdb"),
+            "error must mention cards.cdb, got: {error}"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -776,18 +776,17 @@ pub fn SemicolonTimelineDiagram() -> Element {
     let banner_body: &'static [RichSpan] = if is_neg {
         const {
             &[
-                card("Ash Blossom & Joyous Spring", 14558127),
-                t(" cancels "),
+                t("With the effects negated, "),
                 strong("Draw 2"),
                 t(" after "),
                 tag(";"),
                 t(" on "),
                 card("Pot of Desires", 35261759),
-                t(", and a Counter Trap cancels "),
-                card("Solemn Strike", 40605147),
-                t("'s effect after "),
+                t(" is cancelled and the Summon after "),
                 tag(";"),
-                t("—while your 10 banished cards and 1500 LP stay permanently paid!"),
+                t(" on "),
+                card("Magicians' Souls", 97631303),
+                t(" fails—yet the costs stay paid: your 10 banished cards stay banished and the Spellcaster you sent stays in the GY!"),
             ]
         }
     } else {
@@ -856,7 +855,7 @@ pub fn SemicolonTimelineDiagram() -> Element {
                     div { class: if is_neg { "ndiag-wall-right is-cut" } else { "ndiag-wall-right" },
                         div { class: "ndiag-wall-card-hdr",
                             span { class: "ndiag-wall-outcome",
-                                if is_neg { "✕ NEGATED BY ASH BLOSSOM (0 DRAWN)" } else { "✓ RESOLVES NORMALLY" }
+                                if is_neg { "✕ NEGATED (0 DRAWN)" } else { "✓ RESOLVES NORMALLY" }
                             }
                         }
                         span { class: if is_neg { "ndiag-wall-action is-struck" } else { "ndiag-wall-action" },
@@ -864,17 +863,17 @@ pub fn SemicolonTimelineDiagram() -> Element {
                         }
                     }
                 }
-                // Row 2: Solemn Strike
+                // Row 2: Magicians' Souls
                 div { class: "ndiag-wall-row",
                     div { class: "ndiag-wall-left",
                         div { class: "ndiag-wall-card-hdr",
-                            RichSpansView { spans: const { &[card("Solemn Strike", 40605147)] } }
+                            RichSpansView { spans: const { &[card("Magicians' Souls", 97631303)] } }
                             span { class: "ndiag-lock-tag",
                                 IconSvg { kind: IconGlyph::Lock, tone: DiagTone::Amber, size: 14 }
                                 "LOCKED"
                             }
                         }
-                        span { class: "ndiag-wall-action", "Pay 1500 LP" }
+                        span { class: "ndiag-wall-action", "Send 1 Level 6+ Spellcaster from Deck to GY" }
                     }
                     div { class: "ndiag-wall-divider",
                         span { class: "ndiag-wall-glyph", ";" }
@@ -885,11 +884,11 @@ pub fn SemicolonTimelineDiagram() -> Element {
                     div { class: if is_neg { "ndiag-wall-right is-cut" } else { "ndiag-wall-right" },
                         div { class: "ndiag-wall-card-hdr",
                             span { class: "ndiag-wall-outcome",
-                                if is_neg { "✕ NEGATED BY COUNTER TRAP (LP STILL GONE)" } else { "✓ RESOLVES NORMALLY" }
+                                if is_neg { "✕ NEGATED (SPELLCASTER STAYS IN GY)" } else { "✓ RESOLVES NORMALLY" }
                             }
                         }
                         span { class: if is_neg { "ndiag-wall-action is-struck" } else { "ndiag-wall-action" },
-                            "Negate the Summon or activation, and destroy it"
+                            "Special Summon this card"
                         }
                     }
                 }

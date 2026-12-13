@@ -36,7 +36,7 @@
 - **Card Browser & Master Duel Metadata** — Full-bleed fuzzy search powered by `rapidfuzz`, multi-facet filtering, sorting, hover effect summaries, Master Duel rarity emblems (`UR` / `SR` / `R` / `N`), banlist badges, and TCG/Master Duel popularity rankings.
 - **Archetype Explorer** — Browse all **730 archetypes and card series** with interactive member and support card grids.
 - **Vector SVG Card Renderer & Custom Card Studio** — Renders high-resolution Series-10 vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) with `yugilife` color-grading across every frame type (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap). Draft or tweak custom card text in real time with instant PSCT breakdown and 2D board previews.
-- **Duelist Bootcamp** — Guided interactive learning hub organized into **6 modules** (*Anatomy*, *Chains & Timing*, *Board & Phases*, *Extra Deck & Pendulum*, *Rulings & Limits*, and *Glossary*) with **37 visual lessons** and **140 searchable glossary terms**.
+- **Duelist Bootcamp** — Guided interactive learning hub organized into **6 modules** (*Anatomy*, *Chains & Timing*, *Board & Phases*, *Extra Deck & Pendulum*, *Rulings & Limits*, and *Glossary*) with **38 visual lessons** and **140 searchable glossary terms**.
 - **Keyboard-First Navigation & Offline Caching** — Global shortcuts (`/`, `?`, `Esc`), 2D grid navigation, workspace tab switching, board playback controls, Service Worker artwork caching, and IndexedDB binary snapshot storage.
 
 ## Visual Tour
@@ -69,7 +69,7 @@
     </td>
     <td width="50%" align="center">
       <img src="web/public/images/home/duelist-bootcamp-800w.webp" alt="Duelist Bootcamp" />
-      <br /><sub><strong>Duelist Bootcamp (6 Modules · 37 Lessons · 140 Terms)</strong></sub>
+      <br /><sub><strong>Duelist Bootcamp (6 Modules · 38 Lessons · 140 Terms)</strong></sub>
     </td>
   </tr>
 </table>

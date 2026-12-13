@@ -1601,9 +1601,9 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
     assert.ok(
       /6 modules/i.test(ch06Text) &&
-        /37 visual lessons/i.test(ch06Text) &&
+        /38 visual lessons/i.test(ch06Text) &&
         /140 glossary terms/i.test(ch06Text),
-      `Chapter 06 copy must preserve curriculum scope (6 modules, 37 visual lessons, 140 glossary terms): "${ch06Text}"`,
+      `Chapter 06 copy must preserve curriculum scope (6 modules, 38 visual lessons, 140 glossary terms): "${ch06Text}"`,
     );
 
     const overviewImg = parseHtmlAttributes(

@@ -16,22 +16,24 @@ use crate::bootcamp_data::{
     ProofCardEntry, ProtectionFloodgateCard, QuoteTokenKind, RichSpan, StructuredListItem,
     SummoningMechanicEntry, WalkthroughBlock, ANATOMY_FUSION_CARD_ID, ANATOMY_LANDMARKS,
     ANATOMY_LINK_CARD_ID, ANATOMY_MONSTER_CARD_ID, ANATOMY_PENDULUM_CARD_ID,
-    ANATOMY_SYNCHRO_CARD_ID, ANATOMY_XYZ_CARD_ID, BOARD_SPOTLIGHT_SCENARIOS, BOOTCAMP_CHAPTERS,
-    CHAIN_LIFO_CARDS, CHAIN_LIFO_STEPS, CORE_MAIN_DECK_FRAMES, FUSION_ANATOMY_LANDMARKS,
-    GLOSSARY_TERMS, HANDTRAP_ROLE_CARDS, INLINE_BOARD_COST_VS_EFFECT, INLINE_BOARD_FLOODGATES,
-    INLINE_BOARD_HAND_TRAPS, INLINE_BOARD_TARGETING, INLINE_BOARD_XYZ_OVERLAY,
-    LINK_ANATOMY_LANDMARKS, MODULE1_COND_PROOFS, MODULE1_COST_PROOFS, MODULE1_EFFECT_TYPES_PROOFS,
-    MODULE1_LESSONS, MODULE1_LITMUS_PROOFS, MODULE1_PROOF_CARDS, MODULE1_SYNTAX_PROOFS,
-    MODULE1_TARGETING_PROOFS, MODULE2_CHAIN_BLOCK_PROOFS, MODULE2_FIZZLE_PROOFS, MODULE2_LESSONS,
-    MODULE2_PRIORITY_PROOFS, MODULE2_TIMING_PROOFS, MODULE3_BATTLE_PROOFS, MODULE3_LESSONS,
-    MODULE3_PLAYMAT_PROOFS, MODULE3_SETUP_PROOFS, MODULE4_ED_PROOFS, MODULE4_FUSION_PROOFS,
+    ANATOMY_RITUAL_MONSTER_CARD_ID, ANATOMY_SYNCHRO_CARD_ID, ANATOMY_XYZ_CARD_ID,
+    BOARD_SPOTLIGHT_SCENARIOS, BOOTCAMP_CHAPTERS, CHAIN_LIFO_CARDS, CHAIN_LIFO_STEPS,
+    CORE_MAIN_DECK_FRAMES, FUSION_ANATOMY_LANDMARKS, GLOSSARY_TERMS, HANDTRAP_ROLE_CARDS,
+    INLINE_BOARD_COST_VS_EFFECT, INLINE_BOARD_FLOODGATES, INLINE_BOARD_HAND_TRAPS,
+    INLINE_BOARD_TARGETING, INLINE_BOARD_XYZ_OVERLAY, LINK_ANATOMY_LANDMARKS, MODULE1_COND_PROOFS,
+    MODULE1_COST_PROOFS, MODULE1_EFFECT_TYPES_PROOFS, MODULE1_LESSONS, MODULE1_LITMUS_PROOFS,
+    MODULE1_PROOF_CARDS, MODULE1_SYNTAX_PROOFS, MODULE1_TARGETING_PROOFS,
+    MODULE2_CHAIN_BLOCK_PROOFS, MODULE2_FIZZLE_PROOFS, MODULE2_LESSONS, MODULE2_PRIORITY_PROOFS,
+    MODULE2_TIMING_PROOFS, MODULE3_BATTLE_PROOFS, MODULE3_LESSONS, MODULE3_PLAYMAT_PROOFS,
+    MODULE3_RITUAL_PROOFS, MODULE3_SETUP_PROOFS, MODULE4_ED_PROOFS, MODULE4_FUSION_PROOFS,
     MODULE4_LESSONS, MODULE4_LINK_PROOFS, MODULE4_PENDULUM_PROOFS, MODULE4_SYNCHRO_PROOFS,
     MODULE4_XYZ_PROOFS, MODULE5_ACTIVATION_EFFECT_PROOFS, MODULE5_HANDTRAP_COUNTER_PROOFS,
     MODULE5_LESSONS, MODULE5_OPT_PROOFS, MODULE5_STATE_RESET_PROOFS, MODULE5_SUMMON_NEGATE_PROOFS,
     PENDULUM_ANATOMY_LANDMARKS, PROPERTY_ICONS, PROTECTION_FLOODGATE_CARDS, PSCT_CONJUNCTIONS,
-    PSCT_DISSECTOR_CARDS, REMOVAL_PROOF_CARDS, RITUAL_EXAMPLE_CARD_ID, SPELL_SPEED_TIERS,
-    SPELL_TRAP_ANATOMY_TABS, SUMMONING_MECHANICS, SYNCHRO_ANATOMY_LANDMARKS, TEMPORAL_BADGE_LEGEND,
-    TURN_PHASE_REFERENCE, XYZ_ANATOMY_LANDMARKS,
+    PSCT_DISSECTOR_CARDS, REMOVAL_PROOF_CARDS, RITUAL_EXAMPLE_CARD_ID,
+    RITUAL_MONSTER_ANATOMY_LANDMARKS, SPELL_SPEED_TIERS, SPELL_TRAP_ANATOMY_TABS,
+    SUMMONING_MECHANICS, SYNCHRO_ANATOMY_LANDMARKS, TEMPORAL_BADGE_LEGEND, TURN_PHASE_REFERENCE,
+    XYZ_ANATOMY_LANDMARKS,
 };
 use crate::bridge::{load_bootcamp_progress, save_bootcamp_progress, sleep_ms};
 use crate::components::bootcamp_diagrams::{
@@ -3574,12 +3576,77 @@ fn ModuleBoardView(
             }
         }
 
-        // Lesson 3.6 — Live Duel Board Playthrough Lab (Full-Width)
+        // Lesson 3.6 — Ritual Monsters: Ritual Spells, Tribute Levels & Revival
         if visible(5) {
-            LessonFullFrame {
+            LessonSplitFrame {
                 chapter: BootcampChapterKey::Board,
                 lessons: &MODULE3_LESSONS,
                 lesson_idx: 5,
+                show_all,
+                primary: rsx! {
+                    CardAnatomyShowcase {
+                        key: "anatomy-ritual-monster-{ANATOMY_RITUAL_MONSTER_CARD_ID}",
+                        widget_id: "bootcamp-ritual-monster-anatomy",
+                        card_id: ANATOMY_RITUAL_MONSTER_CARD_ID,
+                        landmarks: &RITUAL_MONSTER_ANATOMY_LANDMARKS,
+                        default_idx: 4,
+                        svg_id_prefix: "anatomy-ritual-monster-",
+                        list_aria_label: "7 Ritual Monster Card Landmarks",
+                    }
+                },
+                bottom_stage: rsx! {
+                    div { class: "bootcamp-summon-grid",
+                        div { class: "bootcamp-summon-card",
+                            div { class: "bootcamp-summon-head",
+                                span { class: "bootcamp-frame-name-group",
+                                    span { class: "bootcamp-frame-swatch frame-swatch-ritual", aria_hidden: "true" }
+                                    h4 { "1. Pair the Spell" }
+                                }
+                                span { class: "bootcamp-summon-badge", "MAIN DECK" }
+                            }
+                            p { class: "bootcamp-summon-formula", "Ritual Monster + the Ritual Spell named on its text" }
+                            p { class: "bootcamp-summon-tip",
+                                "Both pieces stay in the Main Deck; the monster is never an Extra Deck card."
+                            }
+                        }
+                        div { class: "bootcamp-summon-card",
+                            div { class: "bootcamp-summon-head",
+                                span { class: "bootcamp-frame-name-group",
+                                    span { class: "bootcamp-frame-swatch frame-swatch-ritual", aria_hidden: "true" }
+                                    h4 { "2. Tribute at Resolution" }
+                                }
+                                span { class: "bootcamp-summon-badge", "SPELL SPEED 1" }
+                            }
+                            p { class: "bootcamp-summon-formula", "Total Levels exactly equal—or equal or higher—than the monster's Level" }
+                            p { class: "bootcamp-summon-tip",
+                                "The Tributes are not a cost; they leave the field only when the Ritual Spell resolves."
+                            }
+                        }
+                        div { class: "bootcamp-summon-card",
+                            div { class: "bootcamp-summon-head",
+                                span { class: "bootcamp-frame-name-group",
+                                    span { class: "bootcamp-frame-swatch frame-swatch-ritual", aria_hidden: "true" }
+                                    h4 { "3. Ritual Summon" }
+                                }
+                                span { class: "bootcamp-summon-badge", "SPECIAL SUMMON" }
+                            }
+                            p { class: "bootcamp-summon-formula", "Special Summon the Ritual Monster from your hand" }
+                            p { class: "bootcamp-summon-tip",
+                                "A proper Ritual Summon is required before the monster can be revived from the GY."
+                            }
+                        }
+                    }
+                    ProofCardStrip { entries: &MODULE3_RITUAL_PROOFS, prefix: "m3-ritual" }
+                },
+            }
+        }
+
+        // Lesson 3.7 — Live Duel Board Playthrough Lab (Full-Width)
+        if visible(6) {
+            LessonFullFrame {
+                chapter: BootcampChapterKey::Board,
+                lessons: &MODULE3_LESSONS,
+                lesson_idx: 6,
                 show_all,
                 InlineBoardDemo {
                     widget_id: "bootcamp-board-spotlight",

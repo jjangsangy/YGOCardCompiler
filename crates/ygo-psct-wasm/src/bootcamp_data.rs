@@ -137,7 +137,7 @@ pub const BOOTCAMP_CHAPTERS: [BootcampChapterMeta; 6] = [
         title: "Board Zones, Turn Phases & Live Board Lab",
         short_title: "Board & Phases",
         subtitle:
-            "Learn duel setup, win conditions, turn phases, playmat zones, battle damage, Main Deck summoning, and board playthroughs.",
+            "Learn duel setup, win conditions, turn phases, playmat zones, battle damage, Main Deck and Ritual summoning, and board playthroughs.",
     },
     BootcampChapterMeta {
         key: BootcampChapterKey::Summoning,
@@ -427,7 +427,7 @@ pub const fn item_count_label_for_chapter(chapter: BootcampChapterKey) -> &'stat
     match chapter {
         BootcampChapterKey::Anatomy => "10 Lessons",
         BootcampChapterKey::Chains => "7 Lessons",
-        BootcampChapterKey::Board => "6 Lessons",
+        BootcampChapterKey::Board => "7 Lessons",
         BootcampChapterKey::Summoning => "6 Lessons",
         BootcampChapterKey::Rulings => "8 Lessons",
         BootcampChapterKey::Glossary => "140 Terms",
@@ -2403,7 +2403,7 @@ pub const MODULE2_LESSONS: [BootcampLessonMeta; 7] = [
     },
 ];
 
-pub const MODULE3_LESSONS: [BootcampLessonMeta; 6] = [
+pub const MODULE3_LESSONS: [BootcampLessonMeta; 7] = [
     BootcampLessonMeta {
         slug: "duel-setup-win-conditions",
         code: "3.1",
@@ -3031,8 +3031,121 @@ pub const MODULE3_LESSONS: [BootcampLessonMeta; 6] = [
         ],
     },
     BootcampLessonMeta {
-        slug: "live-board-lab",
+        slug: "ritual-monsters",
         code: "3.6",
+        title: "Ritual Monsters: Ritual Spells, Tribute Levels & Revival",
+        short_title: "Ritual Monsters",
+        why_it_matters: &[
+            t("Ritual Monsters are blue-framed Main Deck monsters that "),
+            strong("cannot be Normal Summoned or Set"),
+            t(". They arrive only through a "),
+            kw("Ritual Summon"),
+            t(" performed by a matching Ritual Spell—so if you cannot read the pairing, the Level math, and the timing, the whole summon falls apart."),
+        ],
+        walkthrough: &[
+            WalkthroughBlock::Paragraph(&[
+                t("A Ritual Summon pairs a Ritual Monster in your hand with a Ritual Spell that is allowed to summon it. At resolution, the Spell Tributes monsters from your hand or field, then Special Summons the Ritual Monster. The Tributes are not a cost: they are chosen and sent only as the Spell resolves."),
+            ]),
+            WalkthroughBlock::StepList(&[
+                StructuredListItem {
+                    badge: Some("PAIR"),
+                    lead: "Match the Ritual Spell to the Ritual Monster:",
+                    body: &[
+                        t("Read the Ritual Monster's first sentence. It either names an exact Ritual Spell—"),
+                        card("Sauravis, the Ancient and Ascended", 4810828),
+                        t(" pairs with "),
+                        card("Sprite's Blessing", 37626500),
+                        t("—or names a family, such as any \"Nekroz\" Ritual Spell. If the Spell cannot Ritual Summon that monster, the summon is illegal."),
+                    ],
+                },
+                StructuredListItem {
+                    badge: Some("LEVELS"),
+                    lead: "Follow the Spell's Level requirement:",
+                    body: &[
+                        card("Sprite's Blessing", 37626500),
+                        t(" demands Tributes whose total Levels "),
+                        strong("exactly equal"),
+                        t(" the Ritual Monster's Level, so Level 7 Sauravis needs exactly 7 Levels. "),
+                        card("Chaos Form", 21082832),
+                        t(" instead accepts total Levels "),
+                        strong("equal to or higher"),
+                        t(", and can even banish "),
+                        card("Blue-Eyes White Dragon", 89631139),
+                        t(" or "),
+                        card("Dark Magician", 46986414),
+                        t(" from your GY for the count."),
+                    ],
+                },
+                StructuredListItem {
+                    badge: Some("CHAIN"),
+                    lead: "Activate first, Tribute at resolution:",
+                    body: &[
+                        t("A Ritual Spell is Spell Speed 1 and starts a Chain ("),
+                        lesson_link(
+                            "Spell Speeds (2.2)",
+                            BootcampChapterKey::Chains,
+                            "spell-speeds-damage-step",
+                        ),
+                        t("). Your opponent can respond, remove a planned Tribute, or negate the Spell before the Ritual Summon ever happens ("),
+                        lesson_link(
+                            "Summon Negation Windows (5.7)",
+                            BootcampChapterKey::Rulings,
+                            "summon-negation-windows",
+                        ),
+                        t(")."),
+                    ],
+                },
+                StructuredListItem {
+                    badge: Some("REVIVE"),
+                    lead: "Proper Ritual Summon unlocks revival:",
+                    body: &[
+                        t("Ritual Monsters cannot be Special Summoned from the GY or Banishment until they have been properly Ritual Summoned once. A monster that says "),
+                        quote(&[qt_plain("Must be Ritual Summoned")]),
+                        t("—like "),
+                        card("Blue-Eyes Chaos MAX Dragon", 55410871),
+                        t("—cannot be brought back by "),
+                        card("Monster Reborn", 83764718),
+                        t(" even after a proper Ritual Summon, while a successfully Ritual Summoned Sauravis can be revived. This is the same "),
+                        lesson_link(
+                            "Proper Summon Rule (4.1)",
+                            BootcampChapterKey::Summoning,
+                            "extra-deck-rules",
+                        ),
+                        t(" that governs Extra Deck monsters."),
+                    ],
+                },
+                StructuredListItem {
+                    badge: Some("SEARCH"),
+                    lead: "Assemble both halves of the combo:",
+                    body: &[
+                        t("Ritual decks stay consistent by searching the monster and the Spell. "),
+                        card("Manju of the Ten Thousand Hands", 95492061),
+                        t(" adds a Ritual Monster or Ritual Spell on Normal or Flip Summon, and "),
+                        card("Pre-Preparation of Rites", 13048472),
+                        t(" grabs a Ritual Spell plus the Ritual Monster named on it. Because a Ritual Summon is a Special Summon, it never uses your Normal Summon."),
+                    ],
+                },
+            ]),
+            WalkthroughBlock::Paragraph(&[
+                t("Ritual Monsters are Main Deck monsters—never put them in the Extra Deck. Keep the monster and its Ritual Spell together in the Main Deck, then follow the "),
+                lesson_link(
+                    "Main Deck Summons (3.5)",
+                    BootcampChapterKey::Board,
+                    "main-deck-summoning",
+                ),
+                t(" rules for every other summon on the turn."),
+            ]),
+        ],
+        common_mistake: &[
+            t("Sending the Tribute monsters to the GY when you activate the Ritual Spell. Tributes are chosen and sent only as the Spell resolves, so a response that removes a monster can change whether the Ritual Summon is even possible."),
+        ],
+        golden_takeaway: &[
+            t("A Ritual Summon is a Chain-resolving Special Summon: pair the Ritual Monster with a Ritual Spell, Tribute the Levels the Spell asks for at resolution, and Ritual Summon it properly before any GY revival. It never consumes your Normal Summon."),
+        ],
+    },
+    BootcampLessonMeta {
+        slug: "live-board-lab",
+        code: "3.7",
         title: "Live Duel Board Playthrough Lab",
         short_title: "Live Board Lab",
         why_it_matters: &[
@@ -4882,6 +4995,9 @@ pub const ANATOMY_EQUIP_SPELL_CARD_ID: u32 = 56747793;
 /// Chaos Form — Ritual Spell with `[SPELL CARD 🔥]` Property Icon.
 pub const ANATOMY_RITUAL_SPELL_CARD_ID: u32 = 21082832;
 
+/// Sauravis, the Ancient and Ascended — Level 7 LIGHT Dragon Ritual Effect Monster (2600/2800).
+pub const ANATOMY_RITUAL_MONSTER_CARD_ID: u32 = 4810828;
+
 /// Compulsory Evacuation Device — Normal Trap with blank `[TRAP CARD]` Property Icon slot.
 pub const ANATOMY_NORMAL_TRAP_CARD_ID: u32 = 94192409;
 
@@ -6064,6 +6180,94 @@ pub const PENDULUM_ANATOMY_LANDMARKS: [AnatomyLandmark; 7] = [
     },
 ];
 
+/// Sauravis, the Ancient and Ascended — blue-framed Main Deck Ritual Monster (4810828).
+pub const RITUAL_MONSTER_ANATOMY_LANDMARKS: [AnatomyLandmark; 7] = [
+    AnatomyLandmark {
+        number: 1,
+        label: "Blue Frame & Card Name",
+        description: "Blue frame marks a Ritual Monster that lives in the Main Deck—never in the Extra Deck.",
+        x: 50,
+        y: 46,
+        w: 622,
+        h: 90,
+        pin_x: 36,
+        pin_y: 36,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 2,
+        label: "Attribute",
+        description: "LIGHT Attribute. Some Ritual Spells, such as Sprite's Blessing, only Ritual Summon LIGHT monsters.",
+        x: 672,
+        y: 49,
+        w: 88,
+        h: 88,
+        pin_x: 778,
+        pin_y: 32,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 3,
+        label: "Right-Aligned Level 7 Stars",
+        description: "Level 7 is the amount of Tribute Levels the Ritual Spell must supply (Sprite's Blessing requires exactly 7).",
+        x: 308,
+        y: 140,
+        w: 424,
+        h: 52,
+        pin_x: 766,
+        pin_y: 166,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 4,
+        label: "Type [Dragon / Ritual / Effect]",
+        description: "The Ritual card type confirms it must be Ritual Summoned before it can be revived from the Graveyard.",
+        x: 54,
+        y: 886,
+        w: 470,
+        h: 34,
+        pin_x: 556,
+        pin_y: 890,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 5,
+        label: "Line 1: Ritual Spell Pairing",
+        description: "Names the Ritual Spell that can summon it: 'You can Ritual Summon this card with Sprite's Blessing.'",
+        x: 54,
+        y: 916,
+        w: 705,
+        h: 22,
+        pin_x: 776,
+        pin_y: 927,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 6,
+        label: "Effect Box",
+        description: "Sauravis's Quick Effect banishes itself from the hand to negate an effect that targets a monster you control.",
+        x: 54,
+        y: 938,
+        w: 705,
+        h: 136,
+        pin_x: 776,
+        pin_y: 1005,
+        secondary_rect: None,
+    },
+    AnatomyLandmark {
+        number: 7,
+        label: "ATK / DEF",
+        description: "2600 ATK / 2800 DEF battle stats.",
+        x: 420,
+        y: 1074,
+        w: 338,
+        h: 42,
+        pin_x: 422,
+        pin_y: 1095,
+        secondary_rect: None,
+    },
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameColorMeta {
     pub name: &'static str,
@@ -6408,6 +6612,29 @@ pub const MODULE3_BATTLE_PROOFS: [ProofCardEntry; 4] = [
         card_id: 94192409,
         label: "Triggers Battle Replay",
         takeaway: "Compulsory Evacuation Device returning a defender to hand during the Battle Step changes monster count and triggers a Battle Replay.",
+    },
+];
+
+pub const MODULE3_RITUAL_PROOFS: [ProofCardEntry; 4] = [
+    ProofCardEntry {
+        card_id: 4810828,
+        label: "Revivable Ritual",
+        takeaway: "Sauravis pairs with Sprite's Blessing (exact Levels) and can be revived by Monster Reborn after a proper Ritual Summon.",
+    },
+    ProofCardEntry {
+        card_id: 55410871,
+        label: "Must be Ritual Summoned",
+        takeaway: "Blue-Eyes Chaos MAX Dragon's 'Must be Ritual Summoned' text keeps it a 4000 ATK boss that Monster Reborn cannot bring back.",
+    },
+    ProofCardEntry {
+        card_id: 52068432,
+        label: "Family Ritual",
+        takeaway: "Nekroz of Trishula is Ritual Summoned with any 'Nekroz' Ritual Spell, so one Spell family can summon several different Ritual Monsters.",
+    },
+    ProofCardEntry {
+        card_id: 69815951,
+        label: "Modern Ritual Boss",
+        takeaway: "Drytron Meteonis Draconids is a Level 12 Ritual Monster—Ritual Summoning it is still a Special Summon that leaves your Normal Summon free.",
     },
 ];
 
@@ -6956,7 +7183,7 @@ pub const SUMMONING_MECHANICS: [SummoningMechanicEntry; 4] = [
     },
 ];
 
-pub const RITUAL_EXAMPLE_CARD_ID: u32 = 4810828;
+pub const RITUAL_EXAMPLE_CARD_ID: u32 = ANATOMY_RITUAL_MONSTER_CARD_ID;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSpotlightScenario {
@@ -9063,9 +9290,9 @@ pub const GLOSSARY_TERMS: &[GlossaryTerm] = &[
         category: GlossaryCategory::SummoningRoles,
         visual_cue: "RITUAL SPELL + TRIBUTE → BLUE",
         summary: "Special Summoning a blue Main Deck Ritual Monster from your hand using a Ritual Spell that Tributes monsters from hand/field matching its Level requirement.",
-        app_where: "Board & Phases · Main Deck Summons",
+        app_where: "Board & Phases · Ritual Monsters",
         example_card_id: Some(4810828),
-        related_lesson: Some((BootcampChapterKey::Board, "main-deck-summoning")),
+        related_lesson: Some((BootcampChapterKey::Board, "ritual-monsters")),
     },
     GlossaryTerm {
         id: "battle-position",
@@ -9657,13 +9884,13 @@ mod tests {
         use ygo_psct_core::types::{CardType, LinkMarkers};
         use ygo_psct_core::visualizer::{ActionKind, MoveReason, SubActionDetail, VisualStep};
 
-        assert_eq!(MODULE3_LESSONS.len(), 6);
+        assert_eq!(MODULE3_LESSONS.len(), 7);
         assert_eq!(MODULE4_LESSONS.len(), 6);
         assert_eq!(MODULE5_LESSONS.len(), 8);
-        assert_eq!(lessons_for_chapter(BootcampChapterKey::Board).len(), 6);
+        assert_eq!(lessons_for_chapter(BootcampChapterKey::Board).len(), 7);
         assert_eq!(lessons_for_chapter(BootcampChapterKey::Summoning).len(), 6);
         assert_eq!(lessons_for_chapter(BootcampChapterKey::Rulings).len(), 8);
-        assert_eq!(BootcampProgress::total_trackable_lessons(), 37);
+        assert_eq!(BootcampProgress::total_trackable_lessons(), 38);
         assert_eq!(TEMPORAL_BADGE_LEGEND.len(), 13);
         assert_eq!(SUMMONING_MECHANICS.len(), 4);
         assert_eq!(BOARD_SPOTLIGHT_SCENARIOS.len(), 6);
@@ -9812,6 +10039,7 @@ mod tests {
         card_ids.extend(SUMMONING_MECHANICS.iter().map(|m| m.card_id));
         card_ids.extend(MODULE3_SETUP_PROOFS.iter().map(|p| p.card_id));
         card_ids.extend(MODULE3_BATTLE_PROOFS.iter().map(|p| p.card_id));
+        card_ids.extend(MODULE3_RITUAL_PROOFS.iter().map(|p| p.card_id));
         card_ids.extend(MODULE4_ED_PROOFS.iter().map(|p| p.card_id));
         card_ids.extend(MODULE4_FUSION_PROOFS.iter().map(|p| p.card_id));
         card_ids.extend(MODULE4_SYNCHRO_PROOFS.iter().map(|p| p.card_id));
@@ -10081,6 +10309,7 @@ mod tests {
         for lm in ANATOMY_LANDMARKS
             .iter()
             .chain(SPELL_ANATOMY_LANDMARKS.iter())
+            .chain(RITUAL_MONSTER_ANATOMY_LANDMARKS.iter())
         {
             assert!(
                 !has_psct(lm.label) && !has_psct(lm.description),
@@ -10167,6 +10396,25 @@ mod tests {
         assert!(
             FUSION_ANATOMY_LANDMARKS[2].x > 250,
             "Fusion Level stars must be right-aligned"
+        );
+
+        let ritual = index
+            .get_card(ANATOMY_RITUAL_MONSTER_CARD_ID)
+            .expect("Sauravis (4810828) must exist in cards-index.bin");
+        assert!(ritual.card_type.contains(CardType::MONSTER));
+        assert!(ritual.card_type.contains(CardType::RITUAL));
+        assert_eq!(ritual.level & 0xff, 7);
+        assert!(!ygo_psct_core::compile_card(ritual, Some(index))
+            .monster_blocks
+            .is_empty());
+        assert_eq!(RITUAL_MONSTER_ANATOMY_LANDMARKS.len(), 7);
+        check_landmarks(
+            "RITUAL_MONSTER_ANATOMY_LANDMARKS",
+            &RITUAL_MONSTER_ANATOMY_LANDMARKS,
+        );
+        assert!(
+            RITUAL_MONSTER_ANATOMY_LANDMARKS[2].x > 250,
+            "Ritual Level stars must be right-aligned"
         );
 
         let synchro = index
@@ -10489,8 +10737,8 @@ mod tests {
         }
 
         assert_eq!(
-            total_lessons, 37,
-            "Expected 37 total lessons across Modules 01–05"
+            total_lessons, 38,
+            "Expected 38 total lessons across Modules 01–05"
         );
         assert!(
             cross_module_links >= 25,
@@ -12211,9 +12459,9 @@ mod tests {
         assert_eq!(dingirsu_step.action, ActionKind::Move);
         assert_eq!(dingirsu_step.move_reason, Some(MoveReason::Attach));
 
-        // Defect 4: Lesson 3.6 & Duel Board captions accurately describe Sky Blue / Indigo resolution arcs (never "Emerald").
+        // Defect 4: Lesson 3.7 & Duel Board captions accurately describe Sky Blue / Indigo resolution arcs (never "Emerald").
         let lab = lesson_meta_by_slug(BootcampChapterKey::Board, "live-board-lab")
-            .expect("Lesson 3.6 must exist");
+            .expect("Lesson 3.7 must exist");
         let mut lab_all = String::new();
         visit_rich_spans_text(lab.why_it_matters, &mut |s| lab_all.push_str(s));
         visit_walkthrough_text(lab.walkthrough, &mut |s| lab_all.push_str(s));

@@ -1745,17 +1745,19 @@ mod tests {
         use ygo_psct_core::svg_card::{compute_title_width_and_scale, title_char_advance};
 
         // YGOCardTitle metrics at TITLE_FONT_SIZE_PX=60, horizontally condensed 0.82,
-        // plus Noto Serif Greek fallback
-        assert!((title_char_advance('@') - 48.71).abs() < 1e-2);
-        assert!((title_char_advance('*') - 19.09).abs() < 1e-2);
-        assert!((title_char_advance('{') - 18.65).abs() < 1e-2);
-        assert!((title_char_advance('}') - 18.65).abs() < 1e-2);
-        assert!((title_char_advance('$') - 27.45).abs() < 1e-2);
-        assert!((title_char_advance('\\') - 20.96).abs() < 1e-2);
-        assert!((title_char_advance('~') - 24.30).abs() < 1e-2);
+        // calibrated against the Series-10 title advance grid plus Noto Serif Greek fallback
+        assert!((title_char_advance('@') - 46.51).abs() < 1e-2);
+        assert!((title_char_advance('*') - 33.47).abs() < 1e-2);
+        assert!((title_char_advance('{') - 33.04).abs() < 1e-2);
+        assert!((title_char_advance('}') - 67.37).abs() < 1e-2);
+        assert!((title_char_advance('$') - 22.79).abs() < 1e-2);
+        assert!((title_char_advance('\\') - 17.77).abs() < 1e-2);
+        assert!((title_char_advance('~') - 20.93).abs() < 1e-2);
         assert!((title_char_advance('α') - 31.44).abs() < 1e-2);
         assert!((title_char_advance('β') - 28.04).abs() < 1e-2);
         assert!((title_char_advance('Ω') - 37.05).abs() < 1e-2);
+        assert!((title_char_advance('★') - 57.07).abs() < 1e-2);
+        assert!((title_char_advance('☆') - 57.07).abs() < 1e-2);
 
         // Short titles whose natural width is < 604 must NEVER be stretched
         for narrow_name in [

@@ -23,8 +23,11 @@ Run:
 from __future__ import annotations
 
 import ast
+import json
+import math
 import re
 import urllib.request
+from copy import deepcopy
 from pathlib import Path
 
 import pathops
@@ -39,14 +42,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FONTS_OUT_DIR = REPO_ROOT / "web" / "public" / "fonts"
 BASE_DIR = REPO_ROOT / "target" / "fonts-work" / "spectral-sc-base"
 RUST_METRICS = REPO_ROOT / "crates" / "ygo-psct-core" / "src" / "svg_card.rs"
+TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "title-font-targets.json"
+CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "title-font-calibration.json"
 
 BASE_URLS = {
     "spectral-sc-600-latin.woff2": "https://fonts.gstatic.com/s/spectralsc/v15/Ktk0ALCRZonmalTgyPmRfs16x3TQN4a3X4ZA.woff2",
     "spectral-sc-600-latin-ext.woff2": "https://fonts.gstatic.com/s/spectralsc/v15/Ktk0ALCRZonmalTgyPmRfs16x3TeN4a3X4ZA3sU.woff2",
 }
 
-TARGET_CAP_UNITS = 714.0
-TARGET_SMALL_CAP_HEIGHT_UNITS = 516.0
+TARGET_CAP_UNITS = 704.722
+TARGET_SMALL_CAP_HEIGHT_UNITS = 533.917
+# Five-point title star geometry fitted from real card scans (Evil★Twin / Cooky☆Yummy):
+# inner radius ratio 0.467, outline hole scale 0.65, and a 978-unit wide / 775-unit tall
+# glyph with a 1160-unit advance (1.16em).
+STAR_ADVANCE_UNITS = 1160.0
+STAR_BBOX_DESIGN = (80.0, -45.0, 1050.0, 730.0)
+STAR_INNER_RATIO = 0.467
+STAR_OUTLINE_SCALE = 0.65
 EMBOLDEN_UNITS = 5.0
 # Digits in the reference face use noticeably lighter strokes than Spectral SC;
 # erode their outlines by this many font units before saving.
@@ -196,6 +208,19 @@ def drop_oldstyle_digit_ccmp(font: TTFont) -> None:
         ]
 
 
+def load_bbox_targets() -> dict[str, list[float]]:
+    if not TARGETS_JSON.exists():
+        return {}
+    data = json.loads(TARGETS_JSON.read_text(encoding="utf-8"))
+    return data.get("bbox_design", {})
+
+
+def load_calibration() -> dict[str, dict[str, float]]:
+    if not CALIBRATION_JSON.exists():
+        return {}
+    return json.loads(CALIBRATION_JSON.read_text(encoding="utf-8"))
+
+
 def ensure_base_fonts() -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     for name, url in BASE_URLS.items():
@@ -254,6 +279,85 @@ def apply_sc_remap(font: TTFont) -> None:
                 table.cmap[code] = f"{ch}.sc"
 
 
+# Non-ASCII title codepoints whose base Spectral outlines do not match the real
+# printed card face. Verified against official card scans:
+#   * Ø in K9-ØØ prints as a small raised round o (not a slashed O)
+#   * Ü in Barbaros Ür prints as a small-cap O with diaeresis
+#   * ú/ä/ñ/é print as small-cap U/A/N/E with their accents
+# Each mapping clones the referenced Spectral glyph under a private glyph name so
+# per-codepoint calibration cannot collide with the source codepoint.
+REAL_CARD_SOURCE_GLYPHS: dict[str, str] = {
+    "Ø": "o",
+    "Ü": "Odieresis",
+    "ú": "Uacute",
+    "ä": "Adieresis",
+    "ñ": "Ntilde",
+    "é": "Eacute",
+}
+
+
+def _raw_star_points(scale: float) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(10):
+        angle = math.pi / 2.0 + i * math.pi / 5.0
+        radius = scale * (1.0 if i % 2 == 0 else STAR_INNER_RATIO)
+        pts.append((radius * math.cos(angle), radius * math.sin(angle)))
+    return pts
+
+
+def build_star_glyph(outline: bool) -> tuple[object, float]:
+    raw_outer = _raw_star_points(1.0)
+    raw_xs = [p[0] for p in raw_outer]
+    raw_ys = [p[1] for p in raw_outer]
+    rmin_x, rmax_x = min(raw_xs), max(raw_xs)
+    rmin_y, rmax_y = min(raw_ys), max(raw_ys)
+    tx0, ty0, tx1, ty1 = STAR_BBOX_DESIGN
+
+    def map_point(pt: tuple[float, float]) -> tuple[float, float]:
+        nx = (pt[0] - rmin_x) / (rmax_x - rmin_x)
+        ny = (pt[1] - rmin_y) / (rmax_y - rmin_y)
+        return (round(tx0 + nx * (tx1 - tx0), 2), round(ty0 + ny * (ty1 - ty0), 2))
+
+    pen = TTGlyphPen(None)
+
+    def draw_contour(points: list[tuple[float, float]]) -> None:
+        pen.moveTo(points[0])
+        for pt in points[1:]:
+            pen.lineTo(pt)
+        pen.closePath()
+
+    draw_contour([map_point(p) for p in raw_outer])
+    if outline:
+        # Reverse the inner contour winding so TrueType treats it as a hole.
+        draw_contour([map_point(p) for p in reversed(_raw_star_points(STAR_OUTLINE_SCALE))])
+    glyph = pen.glyph()
+    x_min = min(map_point(p)[0] for p in raw_outer)
+    return glyph, x_min
+
+
+def apply_real_card_remaps(font: TTFont) -> None:
+    glyf = font["glyf"]
+    hmtx = font["hmtx"]
+    cmap = font.getBestCmap()
+    order = list(font.getGlyphOrder())
+    order_set = set(order)
+    for ch, src_name in REAL_CARD_SOURCE_GLYPHS.items():
+        code = ord(ch)
+        if code not in cmap or src_name not in glyf:
+            continue
+        new_name = f"ygo_u{code:04X}"
+        if new_name not in order_set:
+            glyf[new_name] = deepcopy(glyf[src_name])
+            hmtx[new_name] = hmtx[src_name]
+            order.append(new_name)
+            order_set.add(new_name)
+        for table in font["cmap"].tables:
+            if hasattr(table, "cmap") and code in table.cmap:
+                table.cmap[code] = new_name
+    font.setGlyphOrder(order)
+    font["maxp"].numGlyphs = len(order)
+
+
 def compute_scales(font: TTFont) -> tuple[float, float]:
     apply_sc_remap(font)
     glyf = font["glyf"]
@@ -270,12 +374,18 @@ def compute_scales(font: TTFont) -> tuple[float, float]:
 
 
 def build_font(
-    src_path: Path, out_path: Path, advances: dict[str, float], scales: tuple[float, float]
+    src_path: Path,
+    out_path: Path,
+    advances: dict[str, float],
+    scales: tuple[float, float],
+    bbox_targets: dict[str, list[float]],
+    calibration: dict[str, dict[str, float]],
 ) -> None:
     font = TTFont(src_path)
     apply_sc_remap(font)
     apply_raw_glyph_tweaks(font)
     drop_oldstyle_digit_ccmp(font)
+    apply_real_card_remaps(font)
     glyf = font["glyf"]
     cmap = font.getBestCmap()
     hmtx = font["hmtx"]
@@ -284,11 +394,14 @@ def build_font(
 
     glyph_is_lowercase: set[str] = set()
     glyph_char: dict[str, str] = {}
+    glyph_unicode: dict[str, str] = {}
     glyph_advance_override: dict[str, float] = {}
     for code, glyph_name in cmap.items():
         ch = chr(code)
         if ch.islower():
             glyph_is_lowercase.add(glyph_name)
+        if glyph_name not in glyph_unicode:
+            glyph_unicode[glyph_name] = ch
         if ch.isalpha() and glyph_name not in glyph_char:
             glyph_char[glyph_name] = ch
         adv = advance_for_char(ch, advances)
@@ -352,7 +465,11 @@ def build_font(
             if adv_units is None:
                 adv_units = hmtx[glyph_name][0] * cap_norm
             target: tuple[float, float, float, float] | None = None
-            if glyph_name in digit_glyph_names:
+            unicode_ch = glyph_unicode.get(glyph_name)
+            if unicode_ch is not None and unicode_ch in bbox_targets:
+                tx0, ty0, tx1, ty1 = bbox_targets[unicode_ch]
+                target = (tx0, tx1, ty0, ty1)
+            elif glyph_name in digit_glyph_names:
                 tw = max(adv_units - 84.0, 1.0)
                 target = ((adv_units - tw) / 2.0, adv_units - (adv_units - tw) / 2.0, -8.0, 714.0)
             elif key == "slash":
@@ -376,9 +493,33 @@ def build_font(
                 y_offset = ty0 - by0 * sy
                 y_scale = y_scale * sy
 
+        unicode_key = glyph_unicode.get(glyph_name)
+        calib = calibration.get(unicode_key, {}) if unicode_key is not None else {}
+        cal_sx = calib.get("x_scale", 1.0)
+        cal_sy = calib.get("y_scale", 1.0)
+        cal_sh = calib.get("x_shear", 0.0)
+        pre_x_offset = x_offset
+        pre_y_scale = y_scale
+        pre_y_offset = y_offset
+        x_scale *= cal_sx
+        x_offset = pre_x_offset * cal_sx + pre_y_offset * cal_sh + calib.get("x_shift", 0.0)
+        # Horizontal shear is expressed per pre-calibration y unit, so fold it into
+        # the raw-y coefficient of the final affine transform.
+        x_shear = pre_y_scale * cal_sh
+        y_scale *= cal_sy
+        y_offset = pre_y_offset * cal_sy + calib.get("y_shift", 0.0)
         path = pathops.Path()
-        recorder.replay(TransformPen(path.getPen(), Transform(x_scale, 0, 0, y_scale, x_offset, y_offset)))
-        embolden = EMBOLDEN_UNITS + GLYPH_EMBOLDEN_DELTA.get(key, 0.0)
+        recorder.replay(
+            TransformPen(
+                path.getPen(),
+                Transform(x_scale, 0, x_shear, y_scale, x_offset, y_offset),
+            )
+        )
+        embolden = (
+            EMBOLDEN_UNITS
+            + GLYPH_EMBOLDEN_DELTA.get(key, 0.0)
+            + calib.get("embolden_delta", 0.0)
+        )
         if embolden > 0:
             stroked = pathops.Path()
             stroked.addPath(path)
@@ -390,6 +531,17 @@ def build_font(
             )
             stroked.convertConicsToQuads(0.25)
             path = pathops.op(path, stroked, pathops.PathOp.UNION)
+        elif embolden < 0:
+            eroded = pathops.Path()
+            eroded.addPath(path)
+            eroded.stroke(
+                -embolden,
+                pathops.LineCap.ROUND_CAP,
+                pathops.LineJoin.ROUND_JOIN,
+                4.0,
+            )
+            eroded.convertConicsToQuads(0.25)
+            path = pathops.op(path, eroded, pathops.PathOp.DIFFERENCE)
         if glyph_name in digit_glyph_names and DIGIT_THIN_UNITS > 0:
             cutter = pathops.Path()
             cutter.addPath(path)
@@ -405,6 +557,24 @@ def build_font(
         tt_pen = TTGlyphPen(None)
         path.draw(tt_pen)
         new_glyphs[glyph_name] = tt_pen.glyph()
+
+    # Synthesized title stars fitted to real printed cards (not present in Spectral SC).
+    for code, glyph_name, outline in (
+        (0x2605, "ygo_star_filled", False),
+        (0x2606, "ygo_star_outline", True),
+    ):
+        if glyph_name in new_glyphs:
+            continue
+        star_glyph, star_x_min = build_star_glyph(outline)
+        new_glyphs[glyph_name] = star_glyph
+        glyph_order.append(glyph_name)
+        hmtx[glyph_name] = (int(round(STAR_ADVANCE_UNITS)), int(round(star_x_min)))
+        glyph_advance_override[glyph_name] = STAR_ADVANCE_UNITS
+        for table in font["cmap"].tables:
+            if hasattr(table, "cmap"):
+                table.cmap[code] = glyph_name
+    font.setGlyphOrder(glyph_order)
+    font["maxp"].numGlyphs = len(glyph_order)
 
     for glyph_name, glyph in new_glyphs.items():
         glyf[glyph_name] = glyph
@@ -444,6 +614,13 @@ def build_font(
         name_table.setName("YGOCardTitle", 16, platform_id, enc_id, lang_id)
         name_table.setName("Medium", 17, platform_id, enc_id, lang_id)
 
+    # The reference Series-10 title face has no GSUB/GPOS layout tables. Drop the
+    # inherited Spectral kerning/ligature tables so Chromium uses the exact calibrated
+    # hmtx advances (matching the Rust title layout model) with no kerning surprises.
+    for table_tag in ("GPOS", "GSUB", "GDEF"):
+        if table_tag in font:
+            del font[table_tag]
+
     font.flavor = "woff2"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     font.save(out_path)
@@ -452,6 +629,8 @@ def build_font(
 def main() -> None:
     ensure_base_fonts()
     advances = load_title_advances()
+    bbox_targets = load_bbox_targets()
+    calibration = load_calibration()
     targets = [
         ("spectral-sc-600-latin.woff2", "ygocard-title-latin.woff2"),
         ("spectral-sc-600-latin-ext.woff2", "ygocard-title-latin-ext.woff2"),
@@ -459,7 +638,9 @@ def main() -> None:
     latin_src = BASE_DIR / targets[0][0]
     scales = compute_scales(TTFont(latin_src))
     for src_name, out_name in targets:
-        build_font(BASE_DIR / src_name, FONTS_OUT_DIR / out_name, advances, scales)
+        build_font(
+            BASE_DIR / src_name, FONTS_OUT_DIR / out_name, advances, scales, bbox_targets, calibration
+        )
         print(f"built {out_name}")
 
 

@@ -1608,49 +1608,10 @@ pub fn synthesize_card_artwork(card: &CardData, width: u32, height: u32) -> RgbI
 }
 
 fn char_raw_advance(ch: char, is_sc: bool) -> f32 {
-    match ch.to_ascii_uppercase() {
-        'M' | 'W' => {
-            if is_sc {
-                39.5
-            } else {
-                48.0
-            }
-        }
-        'I' => {
-            if is_sc {
-                16.0
-            } else {
-                19.5
-            }
-        }
-        'J' => {
-            if is_sc {
-                21.5
-            } else {
-                26.5
-            }
-        }
-        'L' | 'F' | 'T' | 'P' | 'E' | 'S' => {
-            if is_sc {
-                28.0
-            } else {
-                34.0
-            }
-        }
-        'A' | 'B' | 'C' | 'D' | 'G' | 'H' | 'K' | 'N' | 'O' | 'Q' | 'R' | 'U' | 'V' | 'X' | 'Y'
-        | 'Z' => {
-            if is_sc {
-                33.0
-            } else {
-                39.5
-            }
-        }
-        ' ' => 17.0,
-        ':' | ';' | '.' | '\'' | '!' | '|' => 12.5,
-        '-' => 19.5,
-        '&' => 35.0,
-        _ => 31.0,
-    }
+    // Title segments uppercase lowercase letters, so restore the lowercase glyph advance
+    // YGOCardTitle uses for small-caps text.
+    let glyph_ch = if is_sc { ch.to_ascii_lowercase() } else { ch };
+    crate::svg_card::title_char_advance(glyph_ch)
 }
 
 fn rasterize_title_glyph_runs(
@@ -1736,8 +1697,8 @@ fn draw_rendered_svg_title(img: &mut RgbImage, layout: &CardSvgLayout) {
             let is_sc = seg.is_small_cap;
             let scale_x = layout.title_scale_x;
             seg.text.chars().map(move |c| {
-                let natural_chromium_adv = char_raw_advance(c, is_sc) * 0.928;
-                (c, is_sc, natural_chromium_adv * scale_x)
+                let natural_adv = char_raw_advance(c, is_sc);
+                (c, is_sc, natural_adv * scale_x)
             })
         })
         .collect();

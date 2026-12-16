@@ -6,7 +6,9 @@ use crate::components::psct_inspector::{
 use crate::components::{resolve_card_placeholder_url, ActiveRequirementQuery};
 use dioxus::prelude::*;
 use std::rc::Rc;
-use ygo_psct_core::svg_card::compute_card_svg_layout;
+use ygo_psct_core::svg_card::{
+    compute_card_svg_layout, TITLE_FONT_SIZE_PX, TITLE_HORIZONTAL_SCALE,
+};
 use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers, Span};
 use ygo_psct_core::visualizer::VisualStep;
 
@@ -22,59 +24,150 @@ pub(crate) fn couple_pendulum_and_monster_lore_px(pend_px: f32, monster_px: f32)
     (pend_px.min(cap), monster_px.min(cap))
 }
 
-/// Proportional glyph advance in `em` units calibrated against `MatrixBook.woff2` in Chromium.
+/// CSS letter-spacing applied to `.ygo-lore-box` (`-0.03em`) and `.ygo-normal-flavor-lore`
+/// (`0.010em`), mirrored in line-fit estimates.
+const LORE_LETTER_SPACING_EM: f32 = -0.03;
+const FLAVOR_LETTER_SPACING_EM: f32 = 0.010;
+
+/// Effective glyph advance in `em` units: Spectral 500 Normal advance plus `.ygo-lore-box`
+/// letter-spacing.
 #[inline]
-fn matrix_book_char_em(ch: char) -> f32 {
-    match ch {
-        'W' => 0.92,
-        '@' => 0.83,
-        'M' => 0.80,
-        'm' => 0.79,
-        'w' => 0.72,
-        'G' | 'N' | 'O' | 'Q' => 0.67,
-        'D' | 'H' | 'U' => 0.65,
-        'A' | 'K' | 'X' | '&' => 0.60,
-        'B' | 'P' | 'R' | 'V' | 'Y' | '0' | '6' | '8' | '9' | '%' | 'n' | 'o' => 0.56,
-        'C' | 'b' | 'd' | 'h' | 'p' | 'q' | 'u' => 0.54,
-        'E' | 'F' | 'T' | 'Z' | 'a' | 'e' | 'g' | 'k' | 'v' | 'x' | 'y' | '4' => 0.50,
-        'L' | 'S' | 'c' | '2' | '3' | '5' | '7' | '#' | '$' | '?' | '/' | '\\' => 0.45,
-        's' | 'z' | '+' | '*' | '-' | '=' | '<' | '>' | '"' => 0.39,
-        'J' | 'r' | 't' => 0.36,
-        '1' | 'I' | 'f' | '(' | ')' | '!' | '|' | '{' | '}' => 0.32,
-        'i' | 'j' | 'l' => 0.27,
-        '[' | ']' => 0.25,
-        ',' | '.' | ':' | ';' | '\'' => 0.23,
-        ' ' => 0.205,
-        _ if ch.is_ascii() => 0.46,
+#[allow(clippy::approx_constant)] // 0.318em is a measured glyph advance, not 1/π.
+fn spectral_char_em(ch: char) -> f32 {
+    let advance = match ch {
+        'W' => 0.995,
+        'M' => 0.968,
+        'm' => 0.870,
+        'H' | 'U' => 0.816,
+        '@' => 0.812,
+        'N' | 'O' | 'Q' => 0.803,
+        'D' => 0.781,
+        'G' => 0.765,
+        '%' => 0.760,
+        'A' => 0.756,
+        'X' => 0.749,
+        'V' => 0.746,
+        'K' => 0.732,
+        'Y' => 0.727,
+        'C' => 0.722,
+        '&' => 0.712,
+        'T' => 0.680,
+        'R' => 0.677,
+        'B' => 0.669,
+        'E' | 'Z' => 0.659,
+        'P' => 0.649,
+        'L' => 0.636,
+        'F' => 0.618,
+        'h' | 'n' => 0.590,
+        'p' => 0.572,
+        'k' => 0.569,
+        'u' => 0.568,
+        'b' | 'd' => 0.565,
+        'q' => 0.563,
+        'g' => 0.545,
+        'o' => 0.542,
+        'S' => 0.541,
+        '0'..='9' | '#' | '$' | '+' | '<' | '=' | '>' | '^' | '~' => 0.514,
+        'x' => 0.509,
+        'a' => 0.495,
+        'e' | 'z' => 0.487,
+        'c' => 0.480,
+        'v' | 'y' | '?' => 0.479,
+        '"' => 0.450,
+        's' => 0.433,
+        'r' => 0.404,
+        'J' => 0.400,
+        'I' => 0.395,
+        '-' => 0.374,
+        't' => 0.362,
+        '*' => 0.361,
+        'f' => 0.349,
+        'i' | 'j' => 0.318,
+        'l' => 0.301,
+        '`' => 0.270,
+        '!' | ',' | '.' | ':' | ';' => 0.254,
+        '(' | ')' | '[' | ']' | '{' | '}' => 0.253,
+        ' ' | '\'' | '/' | '\\' | '|' => 0.250,
+        '_' => 0.500,
+        _ if ch.is_ascii() => 0.500,
         // OCG circled effect numbers ①..⑩, bullet marker ●, and non-ASCII symbols
-        _ => 1.00,
-    }
+        _ => 1.000,
+    };
+    advance + LORE_LETTER_SPACING_EM
 }
 
-/// Proportional glyph advance in `em` units calibrated against `ITCStoneSerifMediumItalic.woff2`.
+/// Effective glyph advance in `em` units: Spectral 600 Italic advance plus
+/// `.ygo-normal-flavor-lore` letter-spacing.
 #[inline]
-fn stone_italic_char_em(ch: char) -> f32 {
-    match ch {
-        'W' => 1.07,
-        '%' => 0.91,
-        'M' => 0.89,
-        'm' => 0.86,
-        'D' | 'H' | 'N' | '&' | '@' => 0.76,
-        'G' | 'O' | 'Q' | 'X' | 'w' => 0.74,
-        'C' | 'U' | 'V' => 0.71,
-        'A' | 'K' => 0.67,
-        'T' | 'Y' | 'Z' => 0.65,
-        'B' | 'R' => 0.61,
-        'E' | 'L' | 'P' | '0'..='9' | 'h' | 'n' | '#' | '$' | '+' | '<' | '=' | '>' | '~' => 0.57,
-        'F' | 'a' | 'b' | 'd' | 'u' => 0.54,
-        'S' | 'k' | 'o' | 'p' | 'q' | 'v' | 'x' | 'y' | 'z' | '*' | '_' => 0.50,
-        'c' | 'e' | 'g' | 's' | '/' | '?' => 0.43,
-        'f' | 'r' | 't' | 'I' | 'J' | '(' | ')' | '-' | '[' | ']' | '{' | '}' | '!' | '"' => 0.34,
-        'i' | 'j' | 'l' | ',' | '.' | ':' | ';' | '\'' | '|' => 0.29,
-        ' ' => 0.22,
-        _ if ch.is_ascii() => 0.48,
-        _ => 1.00,
-    }
+fn spectral_italic_char_em(ch: char) -> f32 {
+    let advance = match ch {
+        'W' => 0.950,
+        'M' => 0.930,
+        'm' => 0.803,
+        '@' => 0.798,
+        'H' | 'O' | 'Q' => 0.772,
+        '&' => 0.771,
+        'U' => 0.768,
+        'N' => 0.765,
+        '%' => 0.753,
+        'D' => 0.743,
+        'G' => 0.718,
+        'A' => 0.717,
+        'K' => 0.715,
+        'X' => 0.710,
+        'V' => 0.693,
+        'Y' => 0.684,
+        'w' => 0.673,
+        'R' => 0.667,
+        'C' => 0.666,
+        'B' => 0.648,
+        'T' => 0.641,
+        'P' => 0.632,
+        'E' => 0.622,
+        'Z' => 0.613,
+        'F' => 0.602,
+        'L' => 0.586,
+        'n' => 0.553,
+        '0'..='9' | '#' | '$' | '+' | '<' | '=' | '>' | '^' | 'u' | '~' => 0.543,
+        'h' => 0.541,
+        'd' => 0.536,
+        'a' => 0.531,
+        'S' | 'p' => 0.525,
+        'b' | 'o' => 0.508,
+        'q' => 0.504,
+        'k' => 0.502,
+        '_' => 0.500,
+        'x' => 0.474,
+        'g' => 0.462,
+        'y' => 0.460,
+        'v' => 0.457,
+        '"' => 0.441,
+        'e' => 0.440,
+        'c' => 0.436,
+        'z' => 0.430,
+        '?' => 0.399,
+        'J' => 0.384,
+        'I' => 0.374,
+        's' => 0.373,
+        'r' => 0.371,
+        '*' => 0.365,
+        '-' => 0.353,
+        't' => 0.335,
+        '\\' => 0.328,
+        'f' => 0.327,
+        'i' => 0.297,
+        'j' => 0.291,
+        '/' => 0.284,
+        'l' => 0.279,
+        '(' | ')' | '[' | ']' | '`' | '{' | '}' => 0.265,
+        '!' => 0.253,
+        '\'' | '|' => 0.250,
+        ',' | '.' | ':' | ';' => 0.247,
+        ' ' => 0.243,
+        _ if ch.is_ascii() => 0.500,
+        _ => 1.000,
+    };
+    advance + FLAVOR_LETTER_SPACING_EM
 }
 
 #[inline]
@@ -182,7 +275,7 @@ pub(crate) fn estimate_lore_blocks_height(
                     0.0,
                     usable_w,
                     italic_scale,
-                    stone_italic_char_em,
+                    spectral_italic_char_em,
                 );
                 if lines > 0.0 {
                     total_lines += lines;
@@ -206,7 +299,7 @@ pub(crate) fn estimate_lore_blocks_height(
                         1.25,
                         usable_w,
                         matrix_scale,
-                        matrix_book_char_em,
+                        spectral_char_em,
                     )
                     .max(1.0);
                 } else if sentences.is_empty() {
@@ -224,7 +317,7 @@ pub(crate) fn estimate_lore_blocks_height(
                                 2.40,
                                 usable_w,
                                 matrix_scale,
-                                matrix_book_char_em,
+                                spectral_char_em,
                             )
                             .max(1.0);
                         } else {
@@ -233,7 +326,7 @@ pub(crate) fn estimate_lore_blocks_height(
                                 1.15,
                                 bullet_usable_w,
                                 matrix_scale,
-                                matrix_book_char_em,
+                                spectral_char_em,
                             )
                             .max(1.0);
                             total_margins += 1.0;
@@ -246,7 +339,7 @@ pub(crate) fn estimate_lore_blocks_height(
                             0.0,
                             usable_w,
                             matrix_scale,
-                            matrix_book_char_em,
+                            spectral_char_em,
                         )
                         .max(1.0);
                     }
@@ -257,7 +350,7 @@ pub(crate) fn estimate_lore_blocks_height(
                         1.25,
                         usable_w,
                         matrix_scale,
-                        matrix_book_char_em,
+                        spectral_char_em,
                     )
                     .max(1.0);
                     total_margins += 2.0;
@@ -273,7 +366,7 @@ pub(crate) fn estimate_lore_blocks_height(
                             1.15,
                             bullet_usable_w,
                             matrix_scale,
-                            matrix_book_char_em,
+                            spectral_char_em,
                         )
                         .max(1.0);
                         if b_idx + 1 < bullets.len() {
@@ -287,7 +380,7 @@ pub(crate) fn estimate_lore_blocks_height(
                             0.0,
                             usable_w,
                             matrix_scale,
-                            matrix_book_char_em,
+                            spectral_char_em,
                         )
                         .max(1.0);
                     }
@@ -299,7 +392,7 @@ pub(crate) fn estimate_lore_blocks_height(
                     0.0,
                     usable_w,
                     matrix_scale,
-                    matrix_book_char_em,
+                    spectral_char_em,
                 );
                 if lines > 0.0 {
                     total_lines += lines;
@@ -391,8 +484,8 @@ pub fn CardSvgView(
         compute_default_passive_span(&pend_indexed, &monster_indexed, &visual_steps)
     };
 
-    let is_light_title = style.title_hex == "#FFFFFF";
-    let compress_title = layout.title_target_width >= 604.0;
+    let title_scale_x = TITLE_HORIZONTAL_SCALE * layout.title_scale_x;
+    let title_transform = format!("translate(60 0) scale({title_scale_x:.4} 1) translate(-60 0)");
 
     let resolved_art_url = art_url.filter(|_| card.id > 0 && card.id != 99999999);
     let data_art_url = resolved_art_url.as_deref().unwrap_or("");
@@ -445,7 +538,7 @@ pub fn CardSvgView(
     // while medium and dense multi-effect cards scale smoothly down to fit 100% of their text
     // above the `ATK/DEF` footer line (`scrollHeight <= clientHeight`) with uniform intra-box prose size.
     let _ = lb;
-    let max_lore_px = if style.is_normal_monster { 24.0 } else { 22.5 };
+    let max_lore_px = if style.is_normal_monster { 24.5 } else { 22.5 };
     let lore_min_px = 11.0;
     let (raw_mon_px, _) = fit_lore_box_typography(
         &document.monster_blocks,
@@ -689,39 +782,22 @@ pub fn CardSvgView(
                 }
             }
 
-            // 3. Matrix Regular Small Caps Title Typography (`x=60..664, y=54..133`)
+            // 3. Series-10 Small Caps Title Typography (`x=60..664, y=54..133`)
             g {
                 "clip-path": "{title_clip_url}",
-                if compress_title {
-                    text {
-                        class: "ygo-card-title-text",
-                        x: "60",
-                        y: "115.5",
-                        "textLength": "604",
-                        "lengthAdjust": "spacingAndGlyphs",
-                        "font-family": "'MatrixRegularSmallCaps', 'Cinzel', 'Palatino', 'Palatino Linotype', Georgia, serif",
-                        "font-size": "86",
-                        "font-weight": "400",
-                        fill: "{style.title_hex}",
-                        stroke: if is_light_title { "rgba(18, 8, 16, 0.45)" } else { "none" },
-                        "stroke-width": if is_light_title { "0.8" } else { "0" },
-                        "paint-order": "stroke",
-                        "{card.name}"
-                    }
-                } else {
-                    text {
-                        class: "ygo-card-title-text",
-                        x: "60",
-                        y: "115.5",
-                        "font-family": "'MatrixRegularSmallCaps', 'Cinzel', 'Palatino', 'Palatino Linotype', Georgia, serif",
-                        "font-size": "86",
-                        "font-weight": "400",
-                        fill: "{style.title_hex}",
-                        stroke: if is_light_title { "rgba(18, 8, 16, 0.45)" } else { "none" },
-                        "stroke-width": if is_light_title { "0.8" } else { "0" },
-                        "paint-order": "stroke",
-                        "{card.name}"
-                    }
+                text {
+                    class: "ygo-card-title-text",
+                    x: "60",
+                    y: "115.5",
+                    "transform": "{title_transform}",
+                    "font-family": "'YGOCardTitle', 'Noto Serif', 'Palatino', 'Palatino Linotype', Georgia, serif",
+                    "font-size": "{TITLE_FONT_SIZE_PX}",
+                    "font-weight": "500",
+                    fill: "{style.title_hex}",
+                    stroke: "none",
+                    "stroke-width": "0",
+                    "paint-order": "stroke",
+                    "{card.name}"
                 }
             }
 
@@ -900,8 +976,8 @@ pub fn CardSvgView(
                     x: "85",
                     y: "849",
                     "text-anchor": "middle",
-                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
-                    "font-size": "46",
+                    "font-family": "'Spectral SC', 'Palatino', Georgia, serif",
+                    "font-size": "42",
                     "font-weight": "700",
                     fill: "#0E0A08",
                     "{layout.left_scale}"
@@ -910,8 +986,8 @@ pub fn CardSvgView(
                     x: "730",
                     y: "849",
                     "text-anchor": "middle",
-                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
-                    "font-size": "46",
+                    "font-family": "'Spectral SC', 'Palatino', Georgia, serif",
+                    "font-size": "42",
                     "font-weight": "700",
                     fill: "#0E0A08",
                     "{layout.right_scale}"
@@ -969,11 +1045,14 @@ pub fn CardSvgView(
                     class: "ygo-type-line",
                     x: "62",
                     y: "912",
-                    "font-family": "'StoneSerifITCTTBold-ArtificialSC', 'ITCStoneSerifStdBold', 'Cinzel', 'Palatino', serif",
-                    "font-size": "23.5",
+                    "font-family": "'Spectral SC', 'Palatino', serif",
+                    "font-size": "25",
                     "font-weight": "700",
                     "letter-spacing": "0.2",
                     fill: "#0E0A08",
+                    stroke: "#0E0A08",
+                    "stroke-width": "0.28",
+                    "paint-order": "stroke",
                     "{type_line}"
                 }
             }
@@ -1040,11 +1119,15 @@ pub fn CardSvgView(
                     x: "749",
                     y: "1105",
                     "text-anchor": "end",
-                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
-                    "font-size": "26.5",
+                    transform: "translate(749 0) scale(0.97 1) translate(-749 0)",
+                    "font-family": "'Spectral SC', 'Palatino', Georgia, serif",
+                    "font-size": "23",
                     "font-weight": "700",
                     "letter-spacing": "0.6",
                     fill: "#0E0A08",
+                    stroke: "#0E0A08",
+                    "stroke-width": "0.5",
+                    "paint-order": "stroke",
                     "{footer_stat}"
                 }
             }
@@ -1054,8 +1137,8 @@ pub fn CardSvgView(
                 class: "ygo-serial-code-text",
                 x: "36",
                 y: "1148",
-                "font-family": "'Stone Serif ITC Semi', 'ITCStoneSerifMedium', 'Palatino', Georgia, serif",
-                "font-size": "17",
+                "font-family": "'Spectral', 'Noto Serif', 'Palatino', Georgia, serif",
+                "font-size": "18.2",
                 "font-weight": "600",
                 fill: "{footer_text_hex}",
                 "{layout.passcode_str}"
@@ -1064,8 +1147,8 @@ pub fn CardSvgView(
                 class: "ygo-edition-text",
                 x: "156",
                 y: "1148",
-                "font-family": "'Stone Serif ITC Semi', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
-                "font-size": "17",
+                "font-family": "'Spectral', 'Noto Serif', 'Palatino', Georgia, serif",
+                "font-size": "17.6",
                 "font-weight": "700",
                 fill: "{footer_text_hex}",
                 "1st Edition"
@@ -1111,12 +1194,12 @@ mod tests {
             &dm_doc.raw_text,
             689.0,
             158.0,
-            24.0,
+            24.5,
             11.0,
         );
         assert!(
-            (23.5..=24.0).contains(&dm_px),
-            "Dark Magician flavor text should use crisp ~24px Series-10 ceiling, got {dm_px}"
+            (24.25..=24.5).contains(&dm_px),
+            "Dark Magician flavor text should use crisp ~24.5px Series-10 ceiling, got {dm_px}"
         );
         assert!(
             estimate_lore_blocks_height(
@@ -1374,7 +1457,10 @@ mod tests {
             22.5,
             11.0,
         );
-        assert!(endy_pend_px >= 16.0 && endy_mon_px >= 16.0);
+        assert!(
+            endy_pend_px >= 15.5 && endy_mon_px >= 15.5,
+            "Endymion pendulum/monster lore px dropped below floor: {endy_pend_px} / {endy_mon_px}"
+        );
         assert!(
             estimate_lore_blocks_height(
                 &endy_doc.pendulum_blocks,
@@ -1399,20 +1485,20 @@ mod tests {
         assert!(anima_px > chorozom_px);
         assert!(chorozom_px >= dragoon_px);
 
-        // 7. Calibrated MatrixBook.woff2 & ITCStoneSerifMediumItalic.woff2 advances (no systematic under-sizing)
-        assert!(matrix_book_char_em('W') > matrix_book_char_em('M'));
-        assert!(matrix_book_char_em('M') > matrix_book_char_em('m'));
-        assert!(matrix_book_char_em('m') > matrix_book_char_em('w'));
-        assert!(matrix_book_char_em('w') > matrix_book_char_em('A'));
-        assert!(matrix_book_char_em('A') > matrix_book_char_em('0'));
-        assert!(matrix_book_char_em('0') > matrix_book_char_em('a'));
+        // 7. Calibrated Spectral 500 Normal & Italic advances (no systematic under-sizing)
+        assert!(spectral_char_em('W') > spectral_char_em('M'));
+        assert!(spectral_char_em('M') > spectral_char_em('m'));
+        assert!(spectral_char_em('m') > spectral_char_em('w'));
+        assert!(spectral_char_em('A') > spectral_char_em('w'));
+        assert!(spectral_char_em('A') > spectral_char_em('0'));
+        assert!(spectral_char_em('0') > spectral_char_em('a'));
         assert!(
-            matrix_book_char_em('1') < matrix_book_char_em('2'),
-            "'1' in MatrixBook (~0.32em) must not be inflated to wide-digit width"
+            (spectral_char_em('1') - spectral_char_em('2')).abs() < 1e-6,
+            "Spectral uses tabular digits (~0.5em each)"
         );
         assert!(
-            matrix_book_char_em(' ') <= 0.22,
-            "space in MatrixBook (~0.205em) must not be inflated"
+            spectral_char_em(' ') <= 0.26,
+            "space in Spectral (~0.25em) must not be inflated"
         );
 
         let ash = make_card(
@@ -1431,8 +1517,8 @@ mod tests {
             11.0,
         );
         assert!(
-            (20.5..=22.0).contains(&ash_px),
-            "Ash Blossom must fill 158px box near ~21.5px instead of under-sizing to 19.25px, got {ash_px}"
+            (20.0..=22.0).contains(&ash_px),
+            "Ash Blossom must fill 158px box near ~21px instead of under-sizing, got {ash_px}"
         );
         assert!(
             estimate_lore_blocks_height(
@@ -1456,7 +1542,7 @@ mod tests {
             &shari_doc.raw_text,
             689.0,
             158.0,
-            24.0,
+            24.5,
             11.0,
         );
         assert!(
@@ -1656,23 +1742,22 @@ mod tests {
 
     #[test]
     fn title_compression_tracks_proportional_glyph_width_without_stretching_narrow_names() {
-        use ygo_psct_core::svg_card::{
-            compute_title_width_and_scale, matrix_small_caps_char_advance,
-        };
+        use ygo_psct_core::svg_card::{compute_title_width_and_scale, title_char_advance};
 
-        // Explicit MatrixRegularSmallCaps.woff2 symbol & Greek glyph calibration at font-size="86"
-        assert!((matrix_small_caps_char_advance('@') - 46.52).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('*') - 33.47).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('{') - 33.05).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('}') - 67.38).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('$') - 22.80).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('\\') - 17.78).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('~') - 20.94).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('α') - 55.02).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('β') - 50.19).abs() < 1e-4);
-        assert!((matrix_small_caps_char_advance('Ω') - 26.73).abs() < 1e-4);
+        // YGOCardTitle metrics at TITLE_FONT_SIZE_PX=60, horizontally condensed 0.82,
+        // plus Noto Serif Greek fallback
+        assert!((title_char_advance('@') - 48.71).abs() < 1e-2);
+        assert!((title_char_advance('*') - 19.09).abs() < 1e-2);
+        assert!((title_char_advance('{') - 18.65).abs() < 1e-2);
+        assert!((title_char_advance('}') - 18.65).abs() < 1e-2);
+        assert!((title_char_advance('$') - 27.45).abs() < 1e-2);
+        assert!((title_char_advance('\\') - 20.96).abs() < 1e-2);
+        assert!((title_char_advance('~') - 24.30).abs() < 1e-2);
+        assert!((title_char_advance('α') - 31.44).abs() < 1e-2);
+        assert!((title_char_advance('β') - 28.04).abs() < 1e-2);
+        assert!((title_char_advance('Ω') - 37.05).abs() < 1e-2);
 
-        // Narrow 19-20 char titles (and short @Ignister names) whose natural width is < 604 must NEVER be stretched
+        // Short titles whose natural width is < 604 must NEVER be stretched
         for narrow_name in [
             "Azamina Ilia Silvia",
             "Level Limit - Area B",
@@ -1681,6 +1766,7 @@ mod tests {
             "Pot of Prosperity",
             "Achichi @Ignister",
             "PSY-Framelord Ω",
+            "Dark Magician",
         ] {
             let (target_w, scale_x) = compute_title_width_and_scale(narrow_name);
             assert!(
@@ -1709,8 +1795,26 @@ mod tests {
                 "{wide_name} exceeds 604 natural width and must trigger textLength=\"604\" compression (got target_w={target_w})"
             );
             assert!(
-                (0.48..1.0).contains(&scale_x),
+                (0.28..1.0).contains(&scale_x),
                 "{wide_name} must condense (< 1.0x) without over-squishing, got scale_x={scale_x}"
+            );
+        }
+
+        // Very long official titles must still fit inside the 604px title clip.
+        for long_name in [
+            "Black Luster Soldier - Soldier of Light and Darkness",
+            "Calamity of the Sacred Beasts - Hamon, Lord of Striking Thunder",
+        ] {
+            let (target_w, scale_x) = compute_title_width_and_scale(long_name);
+            let natural_w: f32 = long_name.chars().map(title_char_advance).sum();
+            assert!(
+                target_w >= 604.0,
+                "{long_name} must be treated as a wide title"
+            );
+            assert!(
+                natural_w * scale_x <= 604.5,
+                "{long_name} must fit the title clip after condensation (width={}, scale_x={scale_x})",
+                natural_w * scale_x
             );
         }
 

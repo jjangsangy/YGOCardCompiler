@@ -101,16 +101,13 @@ const MIN_ANIMATED_FRAME_DURATION_MS = 16;
 const MAX_ANIMATED_FRAME_DURATION_MS = 17;
 
 const SERIES10_FONT_FAMILIES = [
-  "MatrixRegularSmallCaps",
-  "MatrixBoldSmallCaps",
-  "MatrixBook",
-  "StoneSerifITCTTBold-ArtificialSC",
-  "ITCStoneSerifStdBold",
-  "ITCStoneSerifMedium",
-  "ITCStoneSerifMediumItalic",
-  "DFP-ReiSho-W6",
-  "Stone Serif ITC Semi",
+  "YGOCardTitle",
+  "Spectral",
+  "Spectral SC",
+  "Noto Serif",
 ] as const;
+
+const SERIES10_FONT_FACE_BLOCKS = 19 as const;
 
 function stripHtmlTags(markup: string): string {
   return markup
@@ -2346,8 +2343,8 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     const fontFaceBlocks = css.match(/@font-face\s*\{[^}]*\}/g) ?? [];
     assert.equal(
       fontFaceBlocks.length,
-      SERIES10_FONT_FAMILIES.length,
-      `expected ${SERIES10_FONT_FAMILIES.length} Series-10 @font-face rules in web/styles.css`,
+      SERIES10_FONT_FACE_BLOCKS,
+      `expected ${SERIES10_FONT_FACE_BLOCKS} Series-10 @font-face rules in web/styles.css`,
     );
     for (const block of fontFaceBlocks) {
       assert.ok(

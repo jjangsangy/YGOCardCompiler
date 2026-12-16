@@ -48,7 +48,7 @@ pub struct OrbStyle {
     pub kanji: &'static str,
 }
 
-/// Segment of a card title formatted in authentic Matrix Regular Small Caps
+/// Segment of a card title formatted in small-caps title typography
 /// (tall word-initial capital letters + slightly shorter uppercase small-caps).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TitleSegment {
@@ -504,9 +504,9 @@ pub fn resolve_orb(card: &CardData) -> OrbStyle {
     resolve_orb_style(card.card_type, card.attribute)
 }
 
-/// Splits a card name into Matrix Regular Small Caps segments where initial uppercase letters
+/// Splits a card name into small-caps title segments where initial uppercase letters
 /// stay full height (`is_small_cap = false`) and lowercase letters are uppercased (`is_small_cap = true`).
-pub fn segment_matrix_small_caps(title: &str) -> Vec<TitleSegment> {
+pub fn segment_title_small_caps(title: &str) -> Vec<TitleSegment> {
     let mut segments: Vec<TitleSegment> = Vec::new();
     for ch in title.chars() {
         let is_sc = ch.is_ascii_lowercase();
@@ -525,92 +525,135 @@ pub fn segment_matrix_small_caps(title: &str) -> Vec<TitleSegment> {
     segments
 }
 
-/// Proportional glyph advance in SVG `viewBox` units (`font-size="86"`) calibrated against
-/// `MatrixRegularSmallCaps.woff2` metrics in Chromium.
+/// Card title font size in SVG `viewBox` units, calibrated so YGOCardTitle's cap height matches
+/// the Series-10 title slot (`~42px` cap height inside the `y=48..134` clip).
+pub const TITLE_FONT_SIZE_PX: f32 = 60.0;
+
+/// Horizontal condensation applied to the OFL-derived YGOCardTitle face so its advance widths
+/// track the compact Series-10 title face without changing cap height.
+pub const TITLE_HORIZONTAL_SCALE: f32 = 0.82;
+
+/// Glyph advance in `em` units for the OFL-derived YGOCardTitle face, with Noto Serif Greek
+/// fallback metrics for Greek symbols used in card names (e.g. PSY-Framelord Ω).
 #[inline]
-pub fn matrix_small_caps_char_advance(ch: char) -> f32 {
+fn title_char_advance_em(ch: char) -> f32 {
     match ch {
         // Uppercase capitals
-        'W' => 54.97,
-        'M' => 48.38,
-        'O' | 'Q' => 40.48,
-        'G' | 'H' => 40.34,
-        'D' | 'N' => 39.67,
-        'U' => 38.84,
-        'K' => 37.05,
-        'A' => 36.13,
-        'X' => 35.83,
-        'P' => 35.55,
-        'R' => 35.25,
-        'B' => 34.61,
-        'V' => 33.75,
-        'T' => 33.33,
-        'Y' => 33.17,
-        'C' => 33.03,
-        'E' => 30.67,
-        'Z' => 30.03,
-        'F' => 29.88,
-        'S' => 28.38,
-        'L' => 28.09,
-        'J' => 20.92,
-        'I' => 19.13,
-        // Small-caps lowercase
-        'w' => 47.58,
-        'm' => 42.00,
-        'o' | 'q' => 35.47,
-        'g' | 'h' => 35.33,
-        'd' | 'n' => 34.79,
-        'u' => 34.05,
-        'k' => 32.53,
-        'a' => 31.75,
-        'x' => 31.53,
-        'p' => 31.31,
-        'r' => 31.03,
-        'b' => 30.45,
-        'v' => 29.81,
-        't' => 29.45,
-        'c' | 'y' => 29.23,
-        'e' => 27.23,
-        'z' => 26.73,
-        'f' => 26.52,
-        's' => 25.30,
-        'l' => 25.02,
-        'j' => 18.98,
-        'i' => 17.41,
+        '@' => 0.990,
+        'W' => 0.971,
+        'M' => 0.994,
+        'Q' => 0.883,
+        'O' => 0.879,
+        'N' => 0.865,
+        'H' => 0.862,
+        'G' => 0.836,
+        'D' => 0.827,
+        'U' => 0.821,
+        'C' => 0.780,
+        'K' => 0.757,
+        'R' => 0.747,
+        'X' => 0.729,
+        'V' => 0.728,
+        'A' => 0.717,
+        'Y' => 0.702,
+        'B' => 0.674,
+        'T' => 0.667,
+        'Z' => 0.661,
+        'P' => 0.656,
+        'E' => 0.632,
+        'L' => 0.617,
+        'F' => 0.596,
+        'S' => 0.578,
+        'I' => 0.387,
+        'J' => 0.385,
+        // Lowercase small-caps glyphs
+        'w' => 0.870,
+        'm' => 0.863,
+        'n' => 0.779,
+        'o' => 0.777,
+        'q' => 0.767,
+        'h' => 0.751,
+        'd' => 0.748,
+        'g' => 0.732,
+        'u' => 0.705,
+        'c' => 0.639,
+        'k' => 0.673,
+        'r' => 0.603,
+        'x' => 0.650,
+        'a' => 0.650,
+        'v' => 0.637,
+        'y' => 0.636,
+        'z' => 0.607,
+        'b' => 0.604,
+        't' => 0.599,
+        'p' => 0.586,
+        'e' => 0.564,
+        'l' => 0.549,
+        'f' => 0.535,
+        's' => 0.515,
+        'i' => 0.331,
+        'j' => 0.341,
         // Digits, spaces, and punctuation
-        '@' => 46.52,
-        '*' => 33.47,
-        '0'..='9' | '|' | '+' | '=' | '<' | '>' => 33.33,
-        '{' => 33.05,
-        '}' => 67.38,
-        '&' => 31.53,
-        '"' | '#' | '?' => 25.80,
-        '/' => 23.86,
-        '$' => 22.80,
-        '~' => 20.94,
-        '-' | '%' | '(' | ')' | '[' | ']' => 20.92,
-        ' ' => 17.92,
-        '\\' => 17.78,
-        ':' | ';' | '.' | ',' | '\'' | '`' | '!' => 16.70,
-        _ if ch.is_ascii() => 30.00,
-        '\u{0080}'..='\u{024F}' => 40.00,
-        // Greek symbols used in card names (e.g. Vylon / PSY-Framelord / Mathmech)
-        'α' => 55.02,
-        'β' => 50.19,
-        'Ω' => 26.73,
-        _ => 86.00,
+        '%' => 0.740,
+        '&' => 0.807,
+        '0' => 0.653,
+        '4' => 0.619,
+        '6' | '9' => 0.630,
+        '2' => 0.617,
+        '8' => 0.603,
+        '#' => 0.575,
+        '3' => 0.563,
+        '5' => 0.554,
+        '7' => 0.544,
+        '^' => 0.553,
+        '`' => 0.537,
+        '_' => 0.500,
+        '~' => 0.494,
+        '<' => 0.493,
+        '+' | '=' | '>' => 0.481,
+        '?' => 0.462,
+        '$' => 0.558,
+        '/' | '\\' => 0.426,
+        '(' | ')' => 0.423,
+        '[' | ']' => 0.417,
+        '1' => 0.393,
+        '*' => 0.388,
+        '-' => 0.380,
+        '{' | '}' => 0.379,
+        '"' => 0.363,
+        '|' => 0.257,
+        ' ' => 0.332,
+        '!' => 0.269,
+        ',' | ';' => 0.231,
+        '.' | ':' => 0.222,
+        '\'' => 0.200,
+        _ if ch.is_ascii() => 0.600,
+        '\u{0080}'..='\u{024F}' => 0.620,
+        // Greek symbols used in card names (Noto Serif Greek fallback metrics)
+        'α' => 0.639,
+        'β' => 0.570,
+        'Ω' => 0.753,
+        _ => 1.000,
     }
 }
 
-/// Computes the natural `MatrixRegularSmallCaps` width and horizontal condensation factor
+/// Proportional glyph advance in SVG `viewBox` units calibrated against YGOCardTitle at
+/// `TITLE_FONT_SIZE_PX` with `TITLE_HORIZONTAL_SCALE` condensation (and Noto Serif Greek
+/// fallback metrics).
+#[inline]
+pub fn title_char_advance(ch: char) -> f32 {
+    title_char_advance_em(ch) * TITLE_FONT_SIZE_PX * TITLE_HORIZONTAL_SCALE
+}
+
+/// Computes the natural title width and horizontal condensation factor
 /// `(target_width_px, scale_x)` so wide card titles exceeding `604px` condense cleanly without
 /// stretching narrower titles.
 pub fn compute_title_width_and_scale(title: &str) -> (f32, f32) {
-    let natural_w: f32 = title.chars().map(matrix_small_caps_char_advance).sum();
+    let natural_w: f32 = title.chars().map(title_char_advance).sum();
     let clamped_natural_w = natural_w.max(80.0);
     let target_w = natural_w.clamp(90.0, 607.0);
     let scale_x = if natural_w > 604.0 {
-        (604.0 / clamped_natural_w).clamp(0.48, 1.0)
+        (604.0 / clamped_natural_w).clamp(0.28, 1.0)
     } else {
         1.0
     };
@@ -984,7 +1027,7 @@ pub fn compute_lore_typography(char_len: usize, is_monster: bool) -> (f32, f32) 
 pub fn compute_card_svg_layout(card: &CardData) -> CardSvgLayout {
     let frame = resolve_frame_style(card.card_type);
     let orb = resolve_orb(card);
-    let title_segments = segment_matrix_small_caps(&card.name);
+    let title_segments = segment_title_small_caps(&card.name);
     let (title_target_width, title_scale_x) = compute_title_width_and_scale(&card.name);
     let spell_trap_property = if card.card_type.is_spell() || card.card_type.is_trap() {
         Some(spell_trap_property_label(card.card_type))

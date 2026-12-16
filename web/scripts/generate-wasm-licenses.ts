@@ -44,6 +44,42 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(SCRIPT_DIR, "..");
 const REPO_ROOT = path.resolve(WEB_DIR, "..");
 const OUTPUT_PATH = path.join(WEB_DIR, "public", "THIRD_PARTY_LICENSES.txt");
+const FONTS_DIR = path.join(WEB_DIR, "public", "fonts");
+
+const BUNDLED_FONTS = [
+  {
+    name: "YGOCardTitle",
+    detail: "SIL OFL 1.1 derivative of Spectral SC SemiBold (latin, latin-ext)",
+    copyright:
+      "Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)",
+    source: "https://github.com/productiontype/Spectral",
+    licenseFile: "OFL-Spectral.txt",
+  },
+  {
+    name: "Spectral",
+    detail: "weights 400/400 italic/600/700 (latin, latin-ext)",
+    copyright:
+      "Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)",
+    source: "https://github.com/productiontype/Spectral",
+    licenseFile: "OFL-Spectral.txt",
+  },
+  {
+    name: "Spectral SC",
+    detail: "weight 700 (latin, latin-ext)",
+    copyright:
+      "Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)",
+    source: "https://github.com/productiontype/Spectral",
+    licenseFile: "OFL-Spectral.txt",
+  },
+  {
+    name: "Noto Serif",
+    detail: "Greek subset, weight 400 (used as Greek fallback)",
+    copyright:
+      "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)",
+    source: "https://github.com/notofonts/latin-greek-cyrillic",
+    licenseFile: "OFL-NotoSerif.txt",
+  },
+] as const;
 
 const STANDARD_MIT_TEXT = `Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -340,6 +376,35 @@ function main(): void {
   }
 
   lines.push("", "MIT License Text:", "", STANDARD_MIT_TEXT, "");
+
+  lines.push(
+    "-------------------------------------------------------------------------------",
+    "1C. BUNDLED WEB FONTS — SIL OPEN FONT LICENSE 1.1",
+    "-------------------------------------------------------------------------------",
+    "",
+  );
+  for (const font of BUNDLED_FONTS) {
+    lines.push(
+      `- ${font.name} (${font.detail})`,
+      `  ${font.copyright}`,
+      `  Source: ${font.source}`,
+      "  License: SIL Open Font License, Version 1.1",
+    );
+  }
+  const seenFontLicenseFiles = new Set<string>();
+  for (const font of BUNDLED_FONTS) {
+    if (seenFontLicenseFiles.has(font.licenseFile)) {
+      continue;
+    }
+    seenFontLicenseFiles.add(font.licenseFile);
+    const licensePath = path.join(FONTS_DIR, font.licenseFile);
+    const body = fs
+      .readFileSync(licensePath, "utf8")
+      .replace(/\r\n/g, "\n")
+      .trim();
+    lines.push("", `--- web/public/fonts/${font.licenseFile} ---`, body, "");
+  }
+  lines.push("");
 
   if (unicodeGroups.size > 0) {
     const totalUnicodeCrates = Array.from(unicodeGroups.values()).reduce(

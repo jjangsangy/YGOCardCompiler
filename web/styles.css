@@ -5,77 +5,179 @@
    This file defines ONLY Series-10 card `@font-face` rules, workspace-only `:root` tokens,
    and Dioxus workspace UI / state modifiers — never re-declaring rules owned by `web/home.css`. */
 
-/* Official alixsep/yugilife Series-10 Card Typography Fonts */
+/* Bundled SIL OFL 1.1 Series-10 Card Typography Fonts
+   YGOCardTitle (OFL-derived title face), Spectral / Spectral SC (lore, labels, footer),
+   Noto Serif (Greek fallback).
+   License texts ship alongside the fonts as /fonts/OFL-*.txt and in /THIRD_PARTY_LICENSES.txt. */
 @font-face {
-  font-family: "MatrixRegularSmallCaps";
-  src: url("/fonts/MatrixRegularSmallCaps.woff2") format("woff2");
-  font-weight: normal;
+  font-family: "YGOCardTitle";
+  src: url("/fonts/ygocard-title-latin.woff2") format("woff2");
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
-  font-family: "MatrixBoldSmallCaps";
-  src: url("/fonts/MatrixBoldSmallCaps.woff2") format("woff2");
-  font-weight: bold;
+  font-family: "YGOCardTitle";
+  src: url("/fonts/ygocard-title-latin-ext.woff2") format("woff2");
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
 @font-face {
-  font-family: "MatrixBook";
-  src: url("/fonts/MatrixBook.woff2") format("woff2");
-  font-weight: normal;
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
-  font-family: "StoneSerifITCTTBold-ArtificialSC";
-  src: url("/fonts/StoneSerifITCTTSmallCapsBold.ttf") format("truetype");
-  font-weight: bold;
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-400-normal.woff2") format("woff2");
+  font-weight: 400;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
 @font-face {
-  font-family: "ITCStoneSerifStdBold";
-  src: url("/fonts/ITCStoneSerifStdBold.woff2") format("woff2");
-  font-weight: bold;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "ITCStoneSerifMedium";
-  src: url("/fonts/ITCStoneSerifMedium.woff2") format("woff2");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "ITCStoneSerifMediumItalic";
-  src: url("/fonts/ITCStoneSerifMediumItalic.woff2") format("woff2");
-  font-weight: normal;
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-400-italic.woff2") format("woff2");
+  font-weight: 400;
   font-style: italic;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
-  font-family: "DFP-ReiSho-W6";
-  src: url("/fonts/DFP-ReiSho-W6-JAJWA.woff") format("woff");
-  font-weight: normal;
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-400-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-500-normal.woff2") format("woff2");
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
-  font-family: "Stone Serif ITC Semi";
-  src: url("/fonts/StoneSerifITCSemi.ttf") format("truetype");
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-500-normal.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-500-italic.woff2") format("woff2");
+  font-weight: 500;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-500-italic.woff2") format("woff2");
+  font-weight: 500;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-600-normal.woff2") format("woff2");
   font-weight: 600;
   font-style: normal;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-600-normal.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-600-italic.woff2") format("woff2");
+  font-weight: 600;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-600-italic.woff2") format("woff2");
+  font-weight: 600;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Spectral";
+  src: url("/fonts/spectral-latin-ext-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Spectral SC";
+  src: url("/fonts/spectral-sc-latin-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Spectral SC";
+  src: url("/fonts/spectral-sc-latin-ext-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Noto Serif";
+  src: url("/fonts/noto-serif-greek-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
 }
 
 /* Workspace-Only Design Tokens (shared shell/PSCT tokens live canonically in `web/styles/tokens.css` via `web/home.css`) */
@@ -2024,14 +2126,40 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   border-top: 1px solid rgba(71, 85, 105, 0.52);
 }
 
+/* Chromium does not request web fonts referenced only inside SVG <foreignObject>.
+   Hidden pseudo-elements in the regular DOM trigger the same Spectral faces so
+   lore and flavor text render with the intended weights instead of fallbacks. */
+.svg-card-stage::before,
+.svg-card-stage::after {
+  content: "Aa";
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  font-family: "Spectral", serif;
+  font-size: 24px;
+}
+
+.svg-card-stage::before {
+  font-weight: 500;
+  font-style: normal;
+}
+
+.svg-card-stage::after {
+  font-weight: 600;
+  font-style: italic;
+}
+
 /* Embedded SVG foreignObject Lore Box Styling (100% Uniform Series-10 Typography) */
 .ygo-lore-box {
   font-family:
-    "MatrixBook", "ITCStoneSerifMedium", "Palatino", "Palatino Linotype",
-    "Book Antiqua", Georgia, "Times New Roman", serif;
+    "Spectral", "Noto Serif", "Palatino", "Palatino Linotype", "Book Antiqua",
+    Georgia, "Times New Roman", serif;
   font-size: 22.5px;
   line-height: 1.16;
-  font-weight: 400;
+  font-weight: 500;
   font-synthesis: style;
   -webkit-text-size-adjust: none !important;
   text-size-adjust: none !important;
@@ -2047,7 +2175,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   scrollbar-width: none;
   padding: 1px 4px 2px 4px;
   text-align: left;
-  letter-spacing: -0.05px;
+  letter-spacing: -0.03em;
   overflow-wrap: break-word;
   word-wrap: break-word;
   pointer-events: auto;
@@ -2067,11 +2195,13 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 }
 
 .ygo-normal-flavor-lore {
-  font-family:
-    "ITCStoneSerifMediumItalic", "MatrixBook", "Palatino", Georgia, serif;
+  font-family: "Spectral", "Noto Serif", "Palatino", Georgia, serif;
   font-style: italic;
+  font-weight: 600;
   font-size: 24px;
   line-height: 1.18;
+  letter-spacing: 0.010em;
+  padding-top: 3px;
 }
 
 .ygo-pendulum-lore,

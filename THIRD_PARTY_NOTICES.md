@@ -28,6 +28,15 @@ YGOCardCompiler is licensed under the GNU Affero General Public License v3.0 (`A
 
 The compiled WebAssembly bundle (`ygo-psct-wasm`) statically links third-party Rust crates licensed under MIT (including dual-licensed `MIT OR Apache-2.0` crates, for which MIT is elected) and `Unicode-3.0`. The web loader also bundles `fzstd` (<https://github.com/101arrowz/fzstd>, Copyright (c) 2020 Arjun Barrett, MIT License) for client-side Zstandard decompression of the WASM binary and card index. Full copyright and permission notices are generated into [`web/public/THIRD_PARTY_LICENSES.txt`](./web/public/THIRD_PARTY_LICENSES.txt) via `bun run licenses:wasm` (in `web/`) and shipped alongside the web build.
 
-## 4. Trademark Disclaimer
+## 4. Bundled Web Fonts (`SIL OFL 1.1`)
+
+The Series-10 card renderer bundles the following fonts under the SIL Open Font License 1.1 (license texts are shipped in `web/public/fonts/OFL-*.txt` and in [`web/public/THIRD_PARTY_LICENSES.txt`](./web/public/THIRD_PARTY_LICENSES.txt)):
+
+- **YGOCardTitle** (`web/public/fonts/ygocard-title-*.woff2`) — SIL OFL 1.1 derivative of Spectral SC SemiBold. Copyright 2017 The Spectral Project Authors (<https://github.com/productiontype/Spectral>). Card titles.
+- **Spectral** (`web/public/fonts/spectral-*.woff2`) — Copyright 2017 The Spectral Project Authors (<https://github.com/productiontype/Spectral>). Lore body, flavor italic text, and footer labels.
+- **Spectral SC** (`web/public/fonts/spectral-sc-*.woff2`) — Copyright 2017 The Spectral Project Authors (<https://github.com/productiontype/Spectral>). Type line, Pendulum scales, and ATK/DEF labels.
+- **Noto Serif** (`web/public/fonts/noto-serif-greek-400-normal.woff2`) — Copyright 2022 The Noto Project Authors (<https://github.com/notofonts/latin-greek-cyrillic>). Greek fallback subset.
+
+## 5. Trademark Disclaimer
 
 YGOCardCompiler is an independent, fan-made tool and is not affiliated with, endorsed by, or sponsored by Konami Digital Entertainment. Yu-Gi-Oh! and all related card names, artwork, and trademarks are the property of Studio Dice / SHUEISHA, TV TOKYO, KONAMI.

@@ -2,23 +2,26 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
+#     "click>=8.1",
 #     "fonttools",
 #     "brotli",
 #     "skia-pathops",
 # ]
 # ///
-"""Build the OFL-derived YGOCardTitle webfont from Spectral SC SemiBold.
+"""Build the OFL-derived YGO Series-10 card webfonts from Spectral SC.
 
-The generated font is a modified SIL OFL 1.1 derivative of Spectral SC:
-- outlines normalized so title metrics keep cap height at 714/1000 em,
-- lowercase small-cap glyphs sourced from Spectral's `.sc` glyphs and vertically scaled to
-  the Series-10 ~0.723 cap ratio,
-- glyph advances aligned with `title_char_advance_em` in
-  `crates/ygo-psct-core/src/svg_card.rs`,
-- family renamed to `YGOCardTitle` with the original copyright/license metadata retained.
+Generated fonts are modified SIL OFL 1.1 derivatives of Spectral SC:
+  * YGOCardTitle  - title face calibrated to the legacy Series-10 title face
+                    (`MatrixRegularSmallCaps.woff2`) plus real-scan Unicode
+                    remaps and synthesized five-point stars.
+  * YGOCardStats  - ATK/DEF footer face calibrated to the legacy stat face
+                    (`MatrixBoldSmallCaps.woff2`) for the exact stat glyph set.
 
-Run:
-  uv run --with fonttools --with brotli --with skia-pathops python web/scripts/build-title-font.py
+Both families retain the original copyright/license metadata and replace
+Geometry/kerning tables so Chromium follows the calibrated hmtx advances.
+
+Usage:
+  uv run web/scripts/build-fonts.py [all|title|stats] [--out-dir DIR]
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ import urllib.request
 from copy import deepcopy
 from pathlib import Path
 
+import click
 import pathops
 from fontTools.misc.transform import Transform
 from fontTools.pens.boundsPen import BoundsPen
@@ -42,13 +46,161 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FONTS_OUT_DIR = REPO_ROOT / "web" / "public" / "fonts"
 BASE_DIR = REPO_ROOT / "target" / "fonts-work" / "spectral-sc-base"
 RUST_METRICS = REPO_ROOT / "crates" / "ygo-psct-core" / "src" / "svg_card.rs"
-TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "title-font-targets.json"
-CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "title-font-calibration.json"
+TITLE_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "title-font-targets.json"
+TITLE_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "title-font-calibration.json"
+STATS_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-targets.json"
+STATS_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-calibration.json"
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
 
 BASE_URLS = {
     "spectral-sc-600-latin.woff2": "https://fonts.gstatic.com/s/spectralsc/v15/Ktk0ALCRZonmalTgyPmRfs16x3TQN4a3X4ZA.woff2",
     "spectral-sc-600-latin-ext.woff2": "https://fonts.gstatic.com/s/spectralsc/v15/Ktk0ALCRZonmalTgyPmRfs16x3TeN4a3X4ZA3sU.woff2",
+    "spectral-sc-700-latin.woff2": "https://fonts.gstatic.com/s/spectralsc/v15/Ktk0ALCRZonmalTgyPmRfs0exnTQN4Y.woff2",
 }
+
+
+def ensure_base_font(name: str) -> Path:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = BASE_DIR / name
+    if not dest.exists():
+        req = urllib.request.Request(BASE_URLS[name], headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            dest.write_bytes(resp.read())
+    return dest
+
+
+def load_json_dict(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def apply_embolden(path: pathops.Path, embolden: float) -> pathops.Path:
+    """Expand (positive) or erode (negative) a path by a stroke width in design units."""
+    if embolden > 0:
+        stroked = pathops.Path()
+        stroked.addPath(path)
+        stroked.stroke(embolden, pathops.LineCap.ROUND_CAP, pathops.LineJoin.ROUND_JOIN, 4.0)
+        stroked.convertConicsToQuads(0.25)
+        path = pathops.op(path, stroked, pathops.PathOp.UNION)
+    elif embolden < 0:
+        eroded = pathops.Path()
+        eroded.addPath(path)
+        eroded.stroke(-embolden, pathops.LineCap.ROUND_CAP, pathops.LineJoin.ROUND_JOIN, 4.0)
+        eroded.convertConicsToQuads(0.25)
+        path = pathops.op(path, eroded, pathops.PathOp.DIFFERENCE)
+    return path
+
+
+def resolve_calibration(
+    pre_x_scale: float,
+    pre_y_scale: float,
+    pre_x_offset: float,
+    pre_y_offset: float,
+    calib: dict[str, float],
+) -> tuple[float, float, float, float, float, float]:
+    """Compose per-glyph calibration onto the pre-calibration affine.
+
+    Returns (x_scale, x_shear, y_scale, x_offset, y_offset, embolden_delta) where the
+    affine maps raw coordinates as:
+      x' = x_scale * x + x_shear * y + x_offset
+      y' = y_scale * y + y_offset
+    """
+    cal_sx = calib.get("x_scale", 1.0)
+    cal_sy = calib.get("y_scale", 1.0)
+    cal_sh = calib.get("x_shear", 0.0)
+    x_scale = pre_x_scale * cal_sx
+    x_offset = pre_x_offset * cal_sx + pre_y_offset * cal_sh + calib.get("x_shift", 0.0)
+    x_shear = pre_y_scale * cal_sh
+    y_scale = pre_y_scale * cal_sy
+    y_offset = pre_y_offset * cal_sy + calib.get("y_shift", 0.0)
+    return x_scale, x_shear, y_scale, x_offset, y_offset, float(calib.get("embolden_delta", 0.0))
+
+
+def outline_to_glyph(
+    recorder: DecomposingRecordingPen,
+    x_scale: float,
+    x_shear: float,
+    y_scale: float,
+    x_offset: float,
+    y_offset: float,
+    embolden: float = 0.0,
+    thin: float = 0.0,
+) -> object:
+    """Replay an outline through an affine, optional weight change and thinning."""
+    path = pathops.Path()
+    recorder.replay(
+        TransformPen(path.getPen(), Transform(x_scale, 0, x_shear, y_scale, x_offset, y_offset))
+    )
+    path = apply_embolden(path, embolden)
+    if thin > 0:
+        cutter = pathops.Path()
+        cutter.addPath(path)
+        cutter.stroke(thin, pathops.LineCap.ROUND_CAP, pathops.LineJoin.ROUND_JOIN, 4.0)
+        cutter.convertConicsToQuads(0.25)
+        path = pathops.op(path, cutter, pathops.PathOp.DIFFERENCE)
+    path.convertConicsToQuads(0.25)
+    pen = TTGlyphPen(None)
+    path.draw(pen)
+    return pen.glyph()
+
+
+def rename_font_family(
+    font: TTFont,
+    family: str,
+    style_id: str,
+    name2: str | None = None,
+    os2_weight: int | None = None,
+    bold: bool | None = None,
+) -> None:
+    """Replace family/style name records while keeping OFL copyright/license IDs."""
+    name_table = font["name"]
+    replaced_ids = {1, 3, 4, 6, 16, 17}
+    if name2 is not None:
+        replaced_ids.add(2)
+    name_table.names = [n for n in name_table.names if n.nameID not in replaced_ids]
+    for platform_id, enc_id, lang_id in ((3, 1, 0x409), (1, 0, 0)):
+        name_table.setName(family, 1, platform_id, enc_id, lang_id)
+        if name2 is not None:
+            name_table.setName(name2, 2, platform_id, enc_id, lang_id)
+        name_table.setName(f"1.000;YGO;{family}-{style_id}", 3, platform_id, enc_id, lang_id)
+        name_table.setName(f"{family} {style_id}", 4, platform_id, enc_id, lang_id)
+        name_table.setName(f"{family}-{style_id}", 6, platform_id, enc_id, lang_id)
+        name_table.setName(family, 16, platform_id, enc_id, lang_id)
+        name_table.setName(style_id, 17, platform_id, enc_id, lang_id)
+    os2 = font["OS/2"]
+    if os2_weight is not None:
+        os2.usWeightClass = os2_weight
+    if bold is not None:
+        if bold:
+            os2.fsSelection = (os2.fsSelection & ~0x40) | 0x20
+            font["head"].macStyle |= 0x01
+        else:
+            os2.fsSelection = (os2.fsSelection & ~0x20) | 0x40
+            font["head"].macStyle &= ~0x01
+
+
+def strip_tables(font: TTFont, tags: tuple[str, ...]) -> None:
+    for table_tag in tags:
+        if table_tag in font:
+            del font[table_tag]
+
+
+def save_woff2(font: TTFont, out_path: Path) -> None:
+    font.flavor = "woff2"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    font.save(out_path)
+
+
+# ---------------------------------------------------------------------------
+# YGOCardTitle
+# ---------------------------------------------------------------------------
+
+TITLE_LATIN = "ygocard-title-latin.woff2"
+TITLE_LATIN_EXT = "ygocard-title-latin-ext.woff2"
 
 TARGET_CAP_UNITS = 704.722
 TARGET_SMALL_CAP_HEIGHT_UNITS = 533.917
@@ -165,6 +317,22 @@ RAW_GLYPH_TWEAKS: dict[str, dict[int, tuple[float | None, float | None]]] = {
     },
 }
 
+# Non-ASCII title codepoints whose base Spectral outlines do not match the real
+# printed card face. Verified against official card scans:
+#   * Ø in K9-ØØ prints as a small raised round o (not a slashed O)
+#   * Ü in Barbaros Ür prints as a small-cap O with diaeresis
+#   * ú/ä/ñ/é print as small-cap U/A/N/E with their accents
+# Each mapping clones the referenced Spectral glyph under a private glyph name so
+# per-codepoint calibration cannot collide with the source codepoint.
+REAL_CARD_SOURCE_GLYPHS: dict[str, str] = {
+    "Ø": "o",
+    "Ü": "Odieresis",
+    "ú": "Uacute",
+    "ä": "Adieresis",
+    "ñ": "Ntilde",
+    "é": "Eacute",
+}
+
 
 def apply_raw_glyph_tweaks(font: TTFont) -> None:
     glyf = font["glyf"]
@@ -206,29 +374,6 @@ def drop_oldstyle_digit_ccmp(font: TTFont) -> None:
         record.Feature.LookupListIndex = [
             idx for idx in record.Feature.LookupListIndex if idx not in oldstyle_lookups
         ]
-
-
-def load_bbox_targets() -> dict[str, list[float]]:
-    if not TARGETS_JSON.exists():
-        return {}
-    data = json.loads(TARGETS_JSON.read_text(encoding="utf-8"))
-    return data.get("bbox_design", {})
-
-
-def load_calibration() -> dict[str, dict[str, float]]:
-    if not CALIBRATION_JSON.exists():
-        return {}
-    return json.loads(CALIBRATION_JSON.read_text(encoding="utf-8"))
-
-
-def ensure_base_fonts() -> None:
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-    for name, url in BASE_URLS.items():
-        dest = BASE_DIR / name
-        if not dest.exists():
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                dest.write_bytes(resp.read())
 
 
 def load_title_advances() -> dict[str, float]:
@@ -277,23 +422,6 @@ def apply_sc_remap(font: TTFont) -> None:
             ch = chr(code)
             if ch.islower() and f"{ch}.sc" in glyph_order:
                 table.cmap[code] = f"{ch}.sc"
-
-
-# Non-ASCII title codepoints whose base Spectral outlines do not match the real
-# printed card face. Verified against official card scans:
-#   * Ø in K9-ØØ prints as a small raised round o (not a slashed O)
-#   * Ü in Barbaros Ür prints as a small-cap O with diaeresis
-#   * ú/ä/ñ/é print as small-cap U/A/N/E with their accents
-# Each mapping clones the referenced Spectral glyph under a private glyph name so
-# per-codepoint calibration cannot collide with the source codepoint.
-REAL_CARD_SOURCE_GLYPHS: dict[str, str] = {
-    "Ø": "o",
-    "Ü": "Odieresis",
-    "ú": "Uacute",
-    "ä": "Adieresis",
-    "ñ": "Ntilde",
-    "é": "Eacute",
-}
 
 
 def _raw_star_points(scale: float) -> list[tuple[float, float]]:
@@ -358,7 +486,7 @@ def apply_real_card_remaps(font: TTFont) -> None:
     font["maxp"].numGlyphs = len(order)
 
 
-def compute_scales(font: TTFont) -> tuple[float, float]:
+def compute_title_scales(font: TTFont) -> tuple[float, float]:
     apply_sc_remap(font)
     glyf = font["glyf"]
     cmap = font.getBestCmap()
@@ -373,7 +501,7 @@ def compute_scales(font: TTFont) -> tuple[float, float]:
     return cap_norm, lower_y_scale
 
 
-def build_font(
+def build_title_font(
     src_path: Path,
     out_path: Path,
     advances: dict[str, float],
@@ -495,68 +623,20 @@ def build_font(
 
         unicode_key = glyph_unicode.get(glyph_name)
         calib = calibration.get(unicode_key, {}) if unicode_key is not None else {}
-        cal_sx = calib.get("x_scale", 1.0)
-        cal_sy = calib.get("y_scale", 1.0)
-        cal_sh = calib.get("x_shear", 0.0)
-        pre_x_offset = x_offset
-        pre_y_scale = y_scale
-        pre_y_offset = y_offset
-        x_scale *= cal_sx
-        x_offset = pre_x_offset * cal_sx + pre_y_offset * cal_sh + calib.get("x_shift", 0.0)
-        # Horizontal shear is expressed per pre-calibration y unit, so fold it into
-        # the raw-y coefficient of the final affine transform.
-        x_shear = pre_y_scale * cal_sh
-        y_scale *= cal_sy
-        y_offset = pre_y_offset * cal_sy + calib.get("y_shift", 0.0)
-        path = pathops.Path()
-        recorder.replay(
-            TransformPen(
-                path.getPen(),
-                Transform(x_scale, 0, x_shear, y_scale, x_offset, y_offset),
-            )
+        x_scale, x_shear, y_scale, x_offset, y_offset, cal_emb = resolve_calibration(
+            x_scale, y_scale, x_offset, y_offset, calib
         )
-        embolden = (
-            EMBOLDEN_UNITS
-            + GLYPH_EMBOLDEN_DELTA.get(key, 0.0)
-            + calib.get("embolden_delta", 0.0)
+        embolden = EMBOLDEN_UNITS + GLYPH_EMBOLDEN_DELTA.get(key, 0.0) + cal_emb
+        new_glyphs[glyph_name] = outline_to_glyph(
+            recorder,
+            x_scale,
+            x_shear,
+            y_scale,
+            x_offset,
+            y_offset,
+            embolden=embolden,
+            thin=DIGIT_THIN_UNITS if glyph_name in digit_glyph_names else 0.0,
         )
-        if embolden > 0:
-            stroked = pathops.Path()
-            stroked.addPath(path)
-            stroked.stroke(
-                embolden,
-                pathops.LineCap.ROUND_CAP,
-                pathops.LineJoin.ROUND_JOIN,
-                4.0,
-            )
-            stroked.convertConicsToQuads(0.25)
-            path = pathops.op(path, stroked, pathops.PathOp.UNION)
-        elif embolden < 0:
-            eroded = pathops.Path()
-            eroded.addPath(path)
-            eroded.stroke(
-                -embolden,
-                pathops.LineCap.ROUND_CAP,
-                pathops.LineJoin.ROUND_JOIN,
-                4.0,
-            )
-            eroded.convertConicsToQuads(0.25)
-            path = pathops.op(path, eroded, pathops.PathOp.DIFFERENCE)
-        if glyph_name in digit_glyph_names and DIGIT_THIN_UNITS > 0:
-            cutter = pathops.Path()
-            cutter.addPath(path)
-            cutter.stroke(
-                DIGIT_THIN_UNITS,
-                pathops.LineCap.ROUND_CAP,
-                pathops.LineJoin.ROUND_JOIN,
-                4.0,
-            )
-            cutter.convertConicsToQuads(0.25)
-            path = pathops.op(path, cutter, pathops.PathOp.DIFFERENCE)
-        path.convertConicsToQuads(0.25)
-        tt_pen = TTGlyphPen(None)
-        path.draw(tt_pen)
-        new_glyphs[glyph_name] = tt_pen.glyph()
 
     # Synthesized title stars fitted to real printed cards (not present in Spectral SC).
     for code, glyph_name, outline in (
@@ -600,49 +680,261 @@ def build_font(
         os2.sTypoLineGap = int(round(os2.sTypoLineGap * cap_norm))
         os2.usWinAscent = int(round(os2.usWinAscent * cap_norm))
         os2.usWinDescent = int(round(os2.usWinDescent * cap_norm))
-        os2.usWeightClass = 500
 
     # Rename the derivative family while preserving OFL copyright/license metadata.
-    name_table = font["name"]
-    replaced_ids = {1, 3, 4, 6, 16, 17}
-    name_table.names = [n for n in name_table.names if n.nameID not in replaced_ids]
-    for platform_id, enc_id, lang_id in ((3, 1, 0x409), (1, 0, 0)):
-        name_table.setName("YGOCardTitle", 1, platform_id, enc_id, lang_id)
-        name_table.setName("YGOCardTitle Medium", 4, platform_id, enc_id, lang_id)
-        name_table.setName("YGOCardTitle-Medium", 6, platform_id, enc_id, lang_id)
-        name_table.setName("1.000;YGO;YGOCardTitle-Medium", 3, platform_id, enc_id, lang_id)
-        name_table.setName("YGOCardTitle", 16, platform_id, enc_id, lang_id)
-        name_table.setName("Medium", 17, platform_id, enc_id, lang_id)
-
+    rename_font_family(
+        font,
+        family="YGOCardTitle",
+        style_id="Medium",
+        name2=None,
+        os2_weight=500,
+        bold=None,
+    )
     # The reference Series-10 title face has no GSUB/GPOS layout tables. Drop the
     # inherited Spectral kerning/ligature tables so Chromium uses the exact calibrated
     # hmtx advances (matching the Rust title layout model) with no kerning surprises.
-    for table_tag in ("GPOS", "GSUB", "GDEF"):
-        if table_tag in font:
-            del font[table_tag]
-
-    font.flavor = "woff2"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    font.save(out_path)
+    strip_tables(font, ("GPOS", "GSUB", "GDEF"))
+    save_woff2(font, out_path)
 
 
-def main() -> None:
-    ensure_base_fonts()
+def build_title_fonts(
+    out_dir: Path | None = None,
+    targets_path: Path | None = None,
+    calibration_path: Path | None = None,
+) -> None:
+    out_dir = out_dir or FONTS_OUT_DIR
+    targets_path = targets_path or TITLE_TARGETS_JSON
+    calibration_path = calibration_path or TITLE_CALIBRATION_JSON
+    for name in ("spectral-sc-600-latin.woff2", "spectral-sc-600-latin-ext.woff2"):
+        ensure_base_font(name)
     advances = load_title_advances()
-    bbox_targets = load_bbox_targets()
-    calibration = load_calibration()
-    targets = [
-        ("spectral-sc-600-latin.woff2", "ygocard-title-latin.woff2"),
-        ("spectral-sc-600-latin-ext.woff2", "ygocard-title-latin-ext.woff2"),
+    targets = load_json_dict(targets_path)
+    bbox_targets = targets.get("bbox_design", {})
+    calibration = load_json_dict(calibration_path)
+    targets_list = [
+        ("spectral-sc-600-latin.woff2", TITLE_LATIN),
+        ("spectral-sc-600-latin-ext.woff2", TITLE_LATIN_EXT),
     ]
-    latin_src = BASE_DIR / targets[0][0]
-    scales = compute_scales(TTFont(latin_src))
-    for src_name, out_name in targets:
-        build_font(
-            BASE_DIR / src_name, FONTS_OUT_DIR / out_name, advances, scales, bbox_targets, calibration
+    latin_src = BASE_DIR / targets_list[0][0]
+    scales = compute_title_scales(TTFont(latin_src))
+    for src_name, out_name in targets_list:
+        build_title_font(
+            BASE_DIR / src_name,
+            out_dir / out_name,
+            advances,
+            scales,
+            bbox_targets,
+            calibration,
         )
-        print(f"built {out_name}")
+        click.echo(f"built {out_name}")
+
+
+# ---------------------------------------------------------------------------
+# YGOCardStats
+# ---------------------------------------------------------------------------
+
+STATS_BASE_FILE = "spectral-sc-700-latin.woff2"
+STATS_LATIN = "ygocard-stats-latin.woff2"
+
+
+def load_stats_targets(targets_path: Path) -> dict:
+    if not targets_path.exists():
+        raise click.ClickException(
+            f"missing stats targets file {targets_path}; run target/font-similarity/stats_extract_targets.py"
+        )
+    return json.loads(targets_path.read_text(encoding="utf-8"))
+
+
+def build_stats_font(
+    src_path: Path,
+    out_path: Path,
+    targets: dict,
+    calibration: dict[str, dict[str, float]],
+) -> None:
+    font = TTFont(src_path)
+    glyf = font["glyf"]
+    cmap = font.getBestCmap()
+    hmtx = font["hmtx"]
+    glyph_order = font.getGlyphOrder()
+    target_cap = float(targets["cap_height_units"])
+    target_glyphs: dict[str, dict] = targets["glyphs"]
+
+    # Normalize the OFL base so uppercase cap height equals the legacy 590/1000 em.
+    glyph_set = font.getGlyphSet()
+    h_pen = BoundsPen(glyph_set)
+    glyph_set[cmap[ord("H")]].draw(h_pen)
+    base_cap_raw = h_pen.bounds[3] - min(h_pen.bounds[1], 0.0)
+    cap_norm = target_cap / base_cap_raw
+
+    glyph_char: dict[str, str] = {}
+    for code, gname in cmap.items():
+        ch = chr(code)
+        if ch in target_glyphs and gname not in glyph_char:
+            glyph_char[gname] = ch
+
+    new_glyphs = {}
+    for gname in glyph_order:
+        recorder = DecomposingRecordingPen(glyph_set)
+        glyph_set[gname].draw(recorder)
+        if not recorder.value:
+            new_glyphs[gname] = TTGlyphPen(None).glyph()
+            continue
+
+        bounds_pen = BoundsPen(glyph_set)
+        recorder.replay(bounds_pen)
+        bounds = bounds_pen.bounds
+        ch = glyph_char.get(gname)
+        spec = target_glyphs.get(ch) if ch is not None else None
+
+        if spec is not None and spec.get("bbox") is not None and bounds is not None:
+            tx0, ty0, tx1, ty1 = spec["bbox"]
+            bx0, by0 = bounds[0] * cap_norm, bounds[1] * cap_norm
+            bx1, by1 = bounds[2] * cap_norm, bounds[3] * cap_norm
+            fit_x = (tx1 - tx0) / (bx1 - bx0) if bx1 > bx0 else 1.0
+            fit_y = (ty1 - ty0) / (by1 - by0) if by1 > by0 else 1.0
+            x_scale_pre = cap_norm * fit_x
+            y_scale_pre = cap_norm * fit_y
+            x_offset_pre = tx0 - bx0 * fit_x
+            y_offset_pre = ty0 - by0 * fit_y
+        else:
+            x_scale_pre = cap_norm
+            y_scale_pre = cap_norm
+            x_offset_pre = 0.0
+            y_offset_pre = 0.0
+
+        calib = calibration.get(ch, {}) if ch is not None else {}
+        x_scale, x_shear, y_scale, x_offset, y_offset, cal_emb = resolve_calibration(
+            x_scale_pre, y_scale_pre, x_offset_pre, y_offset_pre, calib
+        )
+        new_glyphs[gname] = outline_to_glyph(
+            recorder, x_scale, x_shear, y_scale, x_offset, y_offset, embolden=cal_emb
+        )
+
+    for gname, glyph in new_glyphs.items():
+        glyf[gname] = glyph
+        glyph.recalcBounds(glyf)
+        ch = glyph_char.get(gname)
+        spec = target_glyphs.get(ch) if ch is not None else None
+        if spec is not None:
+            advance = int(round(spec["advance"]))
+        else:
+            advance = int(round(hmtx[gname][0] * cap_norm))
+        x_min = getattr(glyph, "xMin", 0) if glyph.numberOfContours else 0
+        hmtx[gname] = (advance, x_min)
+
+    metrics = targets["metrics"]
+    font["head"].unitsPerEm = 1000
+    hhea = font["hhea"]
+    hhea.ascent = metrics["hhea_ascent"]
+    hhea.descent = metrics["hhea_descent"]
+    hhea.lineGap = metrics["hhea_line_gap"]
+    os2 = font["OS/2"]
+    os2.sTypoAscender = metrics["os2_typo_ascender"]
+    os2.sTypoDescender = metrics["os2_typo_descender"]
+    os2.sTypoLineGap = metrics["os2_typo_line_gap"]
+    os2.usWinAscent = metrics["os2_win_ascent"]
+    os2.usWinDescent = metrics["os2_win_descent"]
+    os2.usWidthClass = 5
+    if hasattr(os2, "sCapHeight"):
+        os2.sCapHeight = int(round(target_cap))
+    if hasattr(os2, "sxHeight"):
+        os2.sxHeight = 0
+
+    rename_font_family(
+        font,
+        family="YGOCardStats",
+        style_id="Bold",
+        name2="Bold",
+        os2_weight=700,
+        bold=True,
+    )
+    strip_tables(font, ("GPOS", "GSUB", "GDEF", "FFTM", "DSIG"))
+    save_woff2(font, out_path)
+
+
+def build_stats_fonts(
+    out_dir: Path | None = None,
+    targets_path: Path | None = None,
+    calibration_path: Path | None = None,
+) -> None:
+    out_dir = out_dir or FONTS_OUT_DIR
+    targets_path = targets_path or STATS_TARGETS_JSON
+    calibration_path = calibration_path or STATS_CALIBRATION_JSON
+    src = ensure_base_font(STATS_BASE_FILE)
+    targets = load_stats_targets(targets_path)
+    calibration = load_json_dict(calibration_path)
+    build_stats_font(src, out_dir / STATS_LATIN, targets, calibration)
+    click.echo(f"built {STATS_LATIN}")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _resolve_dir(out_dir: Path | None) -> Path:
+    return out_dir or FONTS_OUT_DIR
+
+
+@click.group(invoke_without_command=True)
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    """Build derived OFL webfonts (title + ATK/DEF stats)."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(all_cmd)
+
+
+@cli.command("title")
+@click.option(
+    "--out-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output font directory (default: web/public/fonts).",
+)
+@click.option("--targets", type=click.Path(path_type=Path), default=None, help="Title targets JSON.")
+@click.option(
+    "--calibration",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Title calibration JSON.",
+)
+def title_cmd(out_dir: Path | None, targets: Path | None, calibration: Path | None) -> None:
+    """Build YGOCardTitle latin + latin-ext."""
+    build_title_fonts(_resolve_dir(out_dir), targets, calibration)
+
+
+@cli.command("stats")
+@click.option(
+    "--out-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output font directory (default: web/public/fonts).",
+)
+@click.option("--targets", type=click.Path(path_type=Path), default=None, help="Stats targets JSON.")
+@click.option(
+    "--calibration",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Stats calibration JSON.",
+)
+def stats_cmd(out_dir: Path | None, targets: Path | None, calibration: Path | None) -> None:
+    """Build YGOCardStats ATK/DEF face."""
+    build_stats_fonts(_resolve_dir(out_dir), targets, calibration)
+
+
+@cli.command("all")
+@click.option(
+    "--out-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output font directory (default: web/public/fonts).",
+)
+def all_cmd(out_dir: Path | None) -> None:
+    """Build every derived YGO webfont."""
+    out = _resolve_dir(out_dir)
+    build_title_fonts(out)
+    build_stats_fonts(out)
 
 
 if __name__ == "__main__":
-    main()
+    cli()

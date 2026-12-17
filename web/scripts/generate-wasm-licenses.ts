@@ -56,6 +56,14 @@ const BUNDLED_FONTS = [
     licenseFile: "OFL-Spectral.txt",
   },
   {
+    name: "YGOCardStats",
+    detail: "SIL OFL 1.1 derivative of Spectral SC Bold (latin ATK/DEF stat glyphs)",
+    copyright:
+      "Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)",
+    source: "https://github.com/productiontype/Spectral",
+    licenseFile: "OFL-Spectral.txt",
+  },
+  {
     name: "Spectral",
     detail: "weights 400/400 italic/600/700 (latin, latin-ext)",
     copyright:

@@ -219,6 +219,10 @@ SOFTWARE.
   Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)
   Source: https://github.com/productiontype/Spectral
   License: SIL Open Font License, Version 1.1
+- YGOCardStats (SIL OFL 1.1 derivative of Spectral SC Bold (latin ATK/DEF stat glyphs))
+  Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)
+  Source: https://github.com/productiontype/Spectral
+  License: SIL Open Font License, Version 1.1
 - Spectral (weights 400/400 italic/600/700 (latin, latin-ext))
   Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)
   Source: https://github.com/productiontype/Spectral

@@ -1,0 +1,242 @@
+{
+  "source": "target/ground-truth-old/web/public/fonts/MatrixBoldSmallCaps.woff2",
+  "upm": 1000,
+  "cap_height_units": 590.0,
+  "metrics": {
+    "hhea_ascent": 687,
+    "hhea_descent": -187,
+    "hhea_line_gap": 0,
+    "os2_typo_ascender": 800,
+    "os2_typo_descender": -200,
+    "os2_typo_line_gap": 0,
+    "os2_win_ascent": 687,
+    "os2_win_descent": 187
+  },
+  "glyphs": {
+    " ": {
+      "glyph": "space",
+      "advance": 250.0,
+      "bbox": null
+    },
+    "-": {
+      "glyph": "hyphen",
+      "advance": 332.0,
+      "bbox": [
+        46,
+        200,
+        286,
+        269
+      ]
+    },
+    "/": {
+      "glyph": "slash",
+      "advance": 358.0,
+      "bbox": [
+        16,
+        0,
+        363,
+        632
+      ]
+    },
+    "0": {
+      "glyph": "zero",
+      "advance": 496.0,
+      "bbox": [
+        36,
+        -17,
+        459,
+        607
+      ]
+    },
+    "1": {
+      "glyph": "one",
+      "advance": 496.0,
+      "bbox": [
+        129,
+        0,
+        346,
+        599
+      ]
+    },
+    "2": {
+      "glyph": "two",
+      "advance": 496.0,
+      "bbox": [
+        38,
+        0,
+        441,
+        607
+      ]
+    },
+    "3": {
+      "glyph": "three",
+      "advance": 496.0,
+      "bbox": [
+        38,
+        -17,
+        428,
+        604
+      ]
+    },
+    "4": {
+      "glyph": "four",
+      "advance": 496.0,
+      "bbox": [
+        26,
+        0,
+        449,
+        598
+      ]
+    },
+    "5": {
+      "glyph": "five",
+      "advance": 496.0,
+      "bbox": [
+        63,
+        -17,
+        444,
+        590
+      ]
+    },
+    "6": {
+      "glyph": "six",
+      "advance": 496.0,
+      "bbox": [
+        38,
+        -13,
+        467,
+        604
+      ]
+    },
+    "7": {
+      "glyph": "seven",
+      "advance": 496.0,
+      "bbox": [
+        51,
+        0,
+        459,
+        590
+      ]
+    },
+    "8": {
+      "glyph": "eight",
+      "advance": 496.0,
+      "bbox": [
+        33,
+        -13,
+        464,
+        603
+      ]
+    },
+    "9": {
+      "glyph": "nine",
+      "advance": 496.0,
+      "bbox": [
+        27,
+        -14,
+        456,
+        603
+      ]
+    },
+    "?": {
+      "glyph": "question",
+      "advance": 405.0,
+      "bbox": [
+        4,
+        -6,
+        371,
+        463
+      ]
+    },
+    "A": {
+      "glyph": "A",
+      "advance": 533.0,
+      "bbox": [
+        -25,
+        0,
+        550,
+        590
+      ]
+    },
+    "D": {
+      "glyph": "D",
+      "advance": 583.0,
+      "bbox": [
+        17,
+        0,
+        558,
+        590
+      ]
+    },
+    "E": {
+      "glyph": "E",
+      "advance": 458.0,
+      "bbox": [
+        17,
+        0,
+        433,
+        590
+      ]
+    },
+    "F": {
+      "glyph": "F",
+      "advance": 438.0,
+      "bbox": [
+        17,
+        0,
+        433,
+        590
+      ]
+    },
+    "I": {
+      "glyph": "I",
+      "advance": 300.0,
+      "bbox": [
+        25,
+        0,
+        275,
+        590
+      ]
+    },
+    "K": {
+      "glyph": "K",
+      "advance": 558.0,
+      "bbox": [
+        17,
+        0,
+        577,
+        590
+      ]
+    },
+    "L": {
+      "glyph": "L",
+      "advance": 429.0,
+      "bbox": [
+        17,
+        0,
+        424,
+        590
+      ]
+    },
+    "N": {
+      "glyph": "N",
+      "advance": 563.0,
+      "bbox": [
+        17,
+        -69,
+        558,
+        590
+      ]
+    },
+    "T": {
+      "glyph": "T",
+      "advance": 473.0,
+      "bbox": [
+        13,
+        0,
+        461,
+        590
+      ]
+    }
+  }
+}

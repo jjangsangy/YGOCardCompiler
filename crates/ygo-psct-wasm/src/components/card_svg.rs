@@ -1119,15 +1119,11 @@ pub fn CardSvgView(
                     x: "749",
                     y: "1105",
                     "text-anchor": "end",
-                    transform: "translate(749 0) scale(0.97 1) translate(-749 0)",
-                    "font-family": "'Spectral SC', 'Palatino', Georgia, serif",
-                    "font-size": "23",
+                    "font-family": "'YGOCardStats', 'Spectral SC', 'Palatino', Georgia, serif",
+                    "font-size": "26.5",
                     "font-weight": "700",
                     "letter-spacing": "0.6",
                     fill: "#0E0A08",
-                    stroke: "#0E0A08",
-                    "stroke-width": "0.5",
-                    "paint-order": "stroke",
                     "{footer_stat}"
                 }
             }

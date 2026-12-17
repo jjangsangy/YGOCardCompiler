@@ -790,7 +790,7 @@ pub fn CardSvgView(
                     x: "60",
                     y: "115.5",
                     "transform": "{title_transform}",
-                    "font-family": "'YGOCardTitle', 'Noto Serif', 'Palatino', 'Palatino Linotype', Georgia, serif",
+                    "font-family": "'YGOCardTitle', 'Palatino', 'Palatino Linotype', Georgia, serif",
                     "font-size": "{TITLE_FONT_SIZE_PX}",
                     "font-weight": "500",
                     fill: "{style.title_hex}",
@@ -1741,7 +1741,7 @@ mod tests {
         use ygo_psct_core::svg_card::{compute_title_width_and_scale, title_char_advance};
 
         // YGOCardTitle metrics at TITLE_FONT_SIZE_PX=60, horizontally condensed 0.82,
-        // calibrated against the Series-10 title advance grid plus Noto Serif Greek fallback
+        // calibrated against the Series-10 title advance grid (all glyphs bundled in font)
         assert!((title_char_advance('@') - 46.51).abs() < 1e-2);
         assert!((title_char_advance('*') - 33.47).abs() < 1e-2);
         assert!((title_char_advance('{') - 33.04).abs() < 1e-2);

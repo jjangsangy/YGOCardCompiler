@@ -533,8 +533,8 @@ pub const TITLE_FONT_SIZE_PX: f32 = 60.0;
 /// track the compact Series-10 title face without changing cap height.
 pub const TITLE_HORIZONTAL_SCALE: f32 = 0.82;
 
-/// Glyph advance in `em` units for the OFL-derived YGOCardTitle face, with Noto Serif Greek
-/// fallback metrics for Greek symbols used in card names (e.g. PSY-Framelord Ω).
+/// Glyph advance in `em` units for the chimeric YGOCardTitle face, including the
+/// Greek symbols and middle-dot glyphs bundled directly in the font.
 #[inline]
 fn title_char_advance_em(ch: char) -> f32 {
     match ch {
@@ -790,18 +790,17 @@ fn title_char_advance_em(ch: char) -> f32 {
         // Unmapped ASCII / Latin-ext fallbacks.
         _ if ch.is_ascii() => 0.600,
         '\u{0080}'..='\u{024F}' => 0.620,
-        // Greek symbols not present in the title face use Noto Serif Greek fallback metrics.
+        // Greek symbols bundled in YGOCardTitle (Noto Serif Greek outlines).
         'α' => 0.639,
         'β' => 0.570,
-        // Katakana middle dot used as a separator in Reactor card titles (browser fallback glyph).
+        // Katakana middle dot bundled in YGOCardTitle as a centred separator glyph.
         '・' => 1.000,
         _ => 1.000,
     }
 }
 
 /// Proportional glyph advance in SVG `viewBox` units calibrated against YGOCardTitle at
-/// `TITLE_FONT_SIZE_PX` with `TITLE_HORIZONTAL_SCALE` condensation (and Noto Serif Greek
-/// fallback metrics).
+/// `TITLE_FONT_SIZE_PX` with `TITLE_HORIZONTAL_SCALE` condensation.
 #[inline]
 pub fn title_char_advance(ch: char) -> f32 {
     title_char_advance_em(ch) * TITLE_FONT_SIZE_PX * TITLE_HORIZONTAL_SCALE

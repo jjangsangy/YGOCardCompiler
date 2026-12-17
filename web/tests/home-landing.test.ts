@@ -102,12 +102,13 @@ const MAX_ANIMATED_FRAME_DURATION_MS = 17;
 
 const SERIES10_FONT_FAMILIES = [
   "YGOCardTitle",
+  "YGOCardStats",
   "Spectral",
   "Spectral SC",
   "Noto Serif",
 ] as const;
 
-const SERIES10_FONT_FACE_BLOCKS = 19 as const;
+const SERIES10_FONT_FACE_BLOCKS = 20 as const;
 
 function stripHtmlTags(markup: string): string {
   return markup

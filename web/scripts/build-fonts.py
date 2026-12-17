@@ -48,6 +48,7 @@ BASE_DIR = REPO_ROOT / "target" / "fonts-work" / "spectral-sc-base"
 RUST_METRICS = REPO_ROOT / "crates" / "ygo-psct-core" / "src" / "svg_card.rs"
 TITLE_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "title-font-targets.json"
 TITLE_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "title-font-calibration.json"
+TITLE_OVERRIDES_JSON = REPO_ROOT / "web" / "scripts" / "title-glyph-overrides.json"
 STATS_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-targets.json"
 STATS_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-calibration.json"
 
@@ -271,6 +272,12 @@ RAW_GLYPH_TWEAKS: dict[str, dict[int, tuple[float | None, float | None]]] = {
         19: (None, 231.0),
         20: (None, 214.0),
     },
+    # Small-cap m: same shallow-V treatment scaled to its 560-unit cap height.
+    "m.sc": {
+        7: (None, 276.0),
+        19: (None, 196.0),
+        20: (None, 182.0),
+    },
     # Small-cap A: thicker left diagonal, lower/thicker crossbar, slightly wider apex.
     "a.sc": {
         2: (68.0, None),
@@ -486,6 +493,26 @@ def apply_real_card_remaps(font: TTFont) -> None:
     font["maxp"].numGlyphs = len(order)
 
 
+def build_override_glyph(recording: list) -> object:
+    """Build a glyph from a JSON-encoded pen recording in design units."""
+    pen = TTGlyphPen(None)
+    for op, points in recording:
+        pts = [tuple(p) if p is not None else None for p in points]
+        if op == "moveTo":
+            pen.moveTo(pts[0])
+        elif op == "lineTo":
+            pen.lineTo(pts[0])
+        elif op == "qCurveTo":
+            pen.qCurveTo(*pts)
+        elif op == "curveTo":
+            pen.curveTo(*pts)
+        elif op == "closePath":
+            pen.closePath()
+        elif op == "endPath":
+            pen.endPath()
+    return pen.glyph()
+
+
 def compute_title_scales(font: TTFont) -> tuple[float, float]:
     apply_sc_remap(font)
     glyf = font["glyf"]
@@ -508,6 +535,7 @@ def build_title_font(
     scales: tuple[float, float],
     bbox_targets: dict[str, list[float]],
     calibration: dict[str, dict[str, float]],
+    overrides: dict | None = None,
 ) -> None:
     font = TTFont(src_path)
     apply_sc_remap(font)
@@ -519,6 +547,20 @@ def build_title_font(
     hmtx = font["hmtx"]
     glyph_order = font.getGlyphOrder()
     cap_norm, lower_y_scale = scales
+
+    # Synthesized/chimeric replacement glyphs for designs Spectral cannot
+    # approximate or does not contain (&, @, %, Ω, α, β, ・). They are registered
+    # unconditionally so the title font alone draws every glyph in card names.
+    override_glyphs: dict[str, object] = {}
+    if overrides:
+        for ch, data in overrides.get("glyphs", {}).items():
+            code = ord(ch)
+            new_name = f"ygo_title_u{code:04X}"
+            override_glyphs[new_name] = build_override_glyph(data["recording"])
+            for table in font["cmap"].tables:
+                if hasattr(table, "cmap"):
+                    table.cmap[code] = new_name
+        cmap = font.getBestCmap()
 
     glyph_is_lowercase: set[str] = set()
     glyph_char: dict[str, str] = {}
@@ -605,13 +647,6 @@ def build_title_font(
             elif key == "colon":
                 tw = min(131.0, adv_units - 28.0)
                 target = ((adv_units - tw) / 2.0, adv_units - (adv_units - tw) / 2.0, 5.0, 411.0)
-            elif glyph_name == "ampersand.sc":
-                w = bx1 - bx0
-                h = by1 - by0
-                nw = w * 0.852
-                nh = h * 0.86
-                tx0 = bx0 + (w - nw) / 2.0
-                target = (tx0, tx0 + nw, 0.0, nh)
             if target is not None and bx1 > bx0 and by1 > by0:
                 tx0, tx1, ty0, ty1 = target
                 sx = (tx1 - tx0) / (bx1 - bx0)
@@ -638,6 +673,12 @@ def build_title_font(
             thin=DIGIT_THIN_UNITS if glyph_name in digit_glyph_names else 0.0,
         )
 
+    # Register synthesized replacement glyphs (skips transforms/calibration/embolden;
+    # their outlines are already in final card-space design units).
+    for glyph_name, glyph in override_glyphs.items():
+        new_glyphs[glyph_name] = glyph
+        glyph_order.append(glyph_name)
+
     # Synthesized title stars fitted to real printed cards (not present in Spectral SC).
     for code, glyph_name, outline in (
         (0x2605, "ygo_star_filled", False),
@@ -659,11 +700,10 @@ def build_title_font(
     for glyph_name, glyph in new_glyphs.items():
         glyf[glyph_name] = glyph
         glyph.recalcBounds(glyf)
-        old_advance = hmtx[glyph_name][0]
         if glyph_name in glyph_advance_override:
             advance = int(round(glyph_advance_override[glyph_name]))
         else:
-            advance = int(round(old_advance * cap_norm))
+            advance = int(round(hmtx[glyph_name][0] * cap_norm))
         x_min = getattr(glyph, "xMin", 0) if glyph.numberOfContours else 0
         hmtx[glyph_name] = (advance, x_min)
 
@@ -711,6 +751,7 @@ def build_title_fonts(
     targets = load_json_dict(targets_path)
     bbox_targets = targets.get("bbox_design", {})
     calibration = load_json_dict(calibration_path)
+    overrides = load_json_dict(TITLE_OVERRIDES_JSON)
     targets_list = [
         ("spectral-sc-600-latin.woff2", TITLE_LATIN),
         ("spectral-sc-600-latin-ext.woff2", TITLE_LATIN_EXT),
@@ -725,6 +766,7 @@ def build_title_fonts(
             scales,
             bbox_targets,
             calibration,
+            overrides,
         )
         click.echo(f"built {out_name}")
 

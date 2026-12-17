@@ -40,3 +40,5 @@
 /tests/**/*.webp
 /tests/**/*.bmp
 /tests/**/*.gif
+
+__pycache__/

@@ -14,7 +14,7 @@ YGOCardTitle and YGOCardStats are original chimeric faces built on the OFL
 Spectral SC base, designed to the Series-10 card-face grid:
   * YGOCardTitle  - title face: Spectral SC contours refined to the Series-10
                     title spec, custom glyph geometry from
-                    `title-glyph-overrides.json` for glyphs outside the base
+                    `title-glyph-overrides.glyphs` for glyphs outside the base
                     face, Noto Serif Greek symbols, a centred middle dot, and
                     real-scan synthesized five-point stars.
   * YGOCardStats  - ATK/DEF footer face: Spectral SC Bold contours tailored to
@@ -51,7 +51,7 @@ BASE_DIR = REPO_ROOT / "target" / "fonts-work" / "spectral-sc-base"
 RUST_METRICS = REPO_ROOT / "crates" / "ygo-psct-core" / "src" / "svg_card.rs"
 TITLE_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "title-font-targets.json"
 TITLE_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "title-font-calibration.json"
-TITLE_OVERRIDES_JSON = REPO_ROOT / "web" / "scripts" / "title-glyph-overrides.json"
+TITLE_OVERRIDES_FILE = REPO_ROOT / "web" / "scripts" / "title-glyph-overrides.glyphs"
 STATS_TARGETS_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-targets.json"
 STATS_CALIBRATION_JSON = REPO_ROOT / "web" / "scripts" / "stats-font-calibration.json"
 
@@ -497,7 +497,7 @@ def apply_real_card_remaps(font: TTFont) -> None:
 
 
 def build_override_glyph(recording: list) -> object:
-    """Build a glyph from a JSON-encoded pen recording in design units."""
+    """Build a glyph from a parsed pen recording in design units."""
     pen = TTGlyphPen(None)
     for op, points in recording:
         pts = [tuple(p) if p is not None else None for p in points]
@@ -514,6 +514,80 @@ def build_override_glyph(recording: list) -> object:
         elif op == "endPath":
             pen.endPath()
     return pen.glyph()
+
+
+_OVERRIDE_PATH_OPS = {
+    "M": "moveTo",
+    "L": "lineTo",
+    "Q": "qCurveTo",
+    "C": "curveTo",
+    "Z": "closePath",
+    "E": "endPath",
+}
+
+
+def _parse_override_path(lines: list[str], path: Path, ch: str) -> list:
+    recording: list = []
+    for line in lines:
+        parts = line.split()
+        cmd = parts[0]
+        op = _OVERRIDE_PATH_OPS.get(cmd)
+        if op is None:
+            raise click.ClickException(f"{path}: unknown path command {cmd!r} in glyph {ch!r}")
+        if op in ("closePath", "endPath"):
+            recording.append([op, []])
+            continue
+        try:
+            nums = [float(tok) for tok in parts[1:]]
+        except ValueError as exc:
+            raise click.ClickException(f"{path}: bad coordinate in glyph {ch!r}: {line!r}") from exc
+        if len(nums) % 2:
+            raise click.ClickException(f"{path}: odd coordinate count in glyph {ch!r}: {line!r}")
+        points = [[nums[i], nums[i + 1]] for i in range(0, len(nums), 2)]
+        recording.append([op, points])
+    return recording
+
+
+def load_glyph_overrides(path: Path) -> dict:
+    """Parse the line-oriented `.glyphs` outline override format."""
+    glyphs: dict[str, dict] = {}
+    current_ch: str | None = None
+    current: dict | None = None
+    path_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal path_lines
+        if current is not None and current_ch is not None:
+            current["recording"] = _parse_override_path(path_lines, path, current_ch)
+            glyphs[current_ch] = current
+        path_lines = []
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.match(r"^\[U\+([0-9A-Fa-f]{4,6})\]\s*(.*)$", line)
+        if header:
+            flush()
+            current_ch = chr(int(header.group(1), 16))
+            current = {"recording": []}
+            meta = header.group(2).split("#", 1)[0]
+            for token in meta.split():
+                key, sep, value = token.partition("=")
+                if not sep:
+                    continue
+                if key == "adv":
+                    current["advance_units"] = int(value)
+                elif key == "src":
+                    current["source"] = value
+                elif key == "ref":
+                    current["source_glyph"] = value
+            continue
+        if current is None:
+            raise click.ClickException(f"{path}: path command before glyph header: {line!r}")
+        path_lines.append(line)
+    flush()
+    return {"glyphs": glyphs}
 
 
 def compute_title_scales(font: TTFont) -> tuple[float, float]:
@@ -551,7 +625,7 @@ def build_title_font(
     glyph_order = font.getGlyphOrder()
     cap_norm, lower_y_scale = scales
 
-    # Chimeric replacement glyphs (title-glyph-overrides.json): bespoke Series-10
+    # Chimeric replacement glyphs (title-glyph-overrides.glyphs): bespoke Series-10
     # title geometry for glyphs outside the base face, plus Noto Serif Greek
     # symbols (Ω, α, β) and a centred middle dot (・). Registered unconditionally
     # so the title font alone draws every glyph in card names.
@@ -755,7 +829,7 @@ def build_title_fonts(
     targets = load_json_dict(targets_path)
     bbox_targets = targets.get("bbox_design", {})
     calibration = load_json_dict(calibration_path)
-    overrides = load_json_dict(TITLE_OVERRIDES_JSON)
+    overrides = load_glyph_overrides(TITLE_OVERRIDES_FILE)
     targets_list = [
         ("spectral-sc-600-latin.woff2", TITLE_LATIN),
         ("spectral-sc-600-latin-ext.woff2", TITLE_LATIN_EXT),
@@ -781,6 +855,7 @@ def build_title_fonts(
 
 STATS_BASE_FILE = "spectral-sc-700-latin.woff2"
 STATS_LATIN = "ygocard-stats-latin.woff2"
+STATS_OVERRIDES_FILE = REPO_ROOT / "web" / "scripts" / "stats-glyph-overrides.glyphs"
 
 
 def load_stats_targets(targets_path: Path) -> dict:
@@ -796,6 +871,7 @@ def build_stats_font(
     out_path: Path,
     targets: dict,
     calibration: dict[str, dict[str, float]],
+    overrides: dict | None = None,
 ) -> None:
     font = TTFont(src_path)
     glyf = font["glyf"]
@@ -805,7 +881,22 @@ def build_stats_font(
     target_cap = float(targets["cap_height_units"])
     target_glyphs: dict[str, dict] = targets["glyphs"]
 
-    # Normalize the OFL base so uppercase cap height equals the legacy 590/1000 em.
+    # Chimeric replacement glyphs (stats-glyph-overrides.glyphs): bespoke Series-10
+    # ATK/DEF geometry for glyphs outside the Spectral SC Bold base.
+    override_glyphs: dict[str, object] = {}
+    override_advances: dict[str, int] = {}
+    if overrides:
+        for ch, data in overrides.get("glyphs", {}).items():
+            code = ord(ch)
+            new_name = f"ygo_stats_u{code:04X}"
+            override_glyphs[new_name] = build_override_glyph(data["recording"])
+            override_advances[new_name] = int(round(data["advance_units"]))
+            for table in font["cmap"].tables:
+                if hasattr(table, "cmap"):
+                    table.cmap[code] = new_name
+        cmap = font.getBestCmap()
+
+    # Normalize the OFL base so uppercase cap height equals the Series-10 590/1000 em.
     glyph_set = font.getGlyphSet()
     h_pen = BoundsPen(glyph_set)
     glyph_set[cmap[ord("H")]].draw(h_pen)
@@ -856,15 +947,24 @@ def build_stats_font(
             recorder, x_scale, x_shear, y_scale, x_offset, y_offset, embolden=cal_emb
         )
 
+    for gname, glyph in override_glyphs.items():
+        new_glyphs[gname] = glyph
+        glyph_order.append(gname)
+    font.setGlyphOrder(glyph_order)
+    font["maxp"].numGlyphs = len(glyph_order)
+
     for gname, glyph in new_glyphs.items():
         glyf[gname] = glyph
         glyph.recalcBounds(glyf)
-        ch = glyph_char.get(gname)
-        spec = target_glyphs.get(ch) if ch is not None else None
-        if spec is not None:
-            advance = int(round(spec["advance"]))
+        if gname in override_advances:
+            advance = override_advances[gname]
         else:
-            advance = int(round(hmtx[gname][0] * cap_norm))
+            ch = glyph_char.get(gname)
+            spec = target_glyphs.get(ch) if ch is not None else None
+            if spec is not None:
+                advance = int(round(spec["advance"]))
+            else:
+                advance = int(round(hmtx[gname][0] * cap_norm))
         x_min = getattr(glyph, "xMin", 0) if glyph.numberOfContours else 0
         hmtx[gname] = (advance, x_min)
 
@@ -909,7 +1009,8 @@ def build_stats_fonts(
     src = ensure_base_font(STATS_BASE_FILE)
     targets = load_stats_targets(targets_path)
     calibration = load_json_dict(calibration_path)
-    build_stats_font(src, out_dir / STATS_LATIN, targets, calibration)
+    overrides = load_glyph_overrides(STATS_OVERRIDES_FILE) if STATS_OVERRIDES_FILE.exists() else None
+    build_stats_font(src, out_dir / STATS_LATIN, targets, calibration, overrides)
     click.echo(f"built {STATS_LATIN}")
 
 

@@ -525,12 +525,12 @@ pub fn segment_title_small_caps(title: &str) -> Vec<TitleSegment> {
     segments
 }
 
-/// Card title font size in SVG `viewBox` units, calibrated so YGOCardTitle's cap height matches
-/// the Series-10 title slot (`~42px` cap height inside the `y=48..134` clip).
+/// Card title font size in SVG `viewBox` units, sized so YGOCardTitle's cap height fills the
+/// Series-10 title slot (`~42px` cap height inside the `y=48..134` clip).
 pub const TITLE_FONT_SIZE_PX: f32 = 60.0;
 
-/// Horizontal condensation applied to the OFL-derived YGOCardTitle face so its advance widths
-/// track the compact Series-10 title face without changing cap height.
+/// Horizontal condensation applied to YGOCardTitle so its advance widths fit the compact
+/// Series-10 title slot without changing cap height.
 pub const TITLE_HORIZONTAL_SCALE: f32 = 0.82;
 
 /// Glyph advance in `em` units for the chimeric YGOCardTitle face, including the

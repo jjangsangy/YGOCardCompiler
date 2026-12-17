@@ -1,5 +1,5 @@
 {
-  "source": "target/ground-truth-old/web/public/fonts/MatrixBoldSmallCaps.woff2",
+  "design_reference": "Series-10 ATK/DEF card-face grid",
   "upm": 1000,
   "cap_height_units": 590.0,
   "metrics": {

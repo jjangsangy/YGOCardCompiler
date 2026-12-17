@@ -8,17 +8,20 @@
 #     "skia-pathops",
 # ]
 # ///
-"""Build the OFL-derived YGO Series-10 card webfonts from Spectral SC.
+"""Build the original YGO Series-10 card webfonts.
 
-Generated fonts are modified SIL OFL 1.1 derivatives of Spectral SC:
-  * YGOCardTitle  - title face calibrated to the legacy Series-10 title face
-                    (`MatrixRegularSmallCaps.woff2`) plus real-scan Unicode
-                    remaps and synthesized five-point stars.
-  * YGOCardStats  - ATK/DEF footer face calibrated to the legacy stat face
-                    (`MatrixBoldSmallCaps.woff2`) for the exact stat glyph set.
+YGOCardTitle and YGOCardStats are original chimeric faces built on the OFL
+Spectral SC base, designed to the Series-10 card-face grid:
+  * YGOCardTitle  - title face: Spectral SC contours refined to the Series-10
+                    title spec, custom glyph geometry from
+                    `title-glyph-overrides.json` for glyphs outside the base
+                    face, Noto Serif Greek symbols, a centred middle dot, and
+                    real-scan synthesized five-point stars.
+  * YGOCardStats  - ATK/DEF footer face: Spectral SC Bold contours tailored to
+                    the Series-10 stat slot and its glyph set.
 
-Both families retain the original copyright/license metadata and replace
-Geometry/kerning tables so Chromium follows the calibrated hmtx advances.
+Both families retain the original copyright/license metadata and strip layout
+tables so Chromium follows the exact hmtx advances.
 
 Usage:
   uv run web/scripts/build-fonts.py [all|title|stats] [--out-dir DIR]
@@ -548,9 +551,10 @@ def build_title_font(
     glyph_order = font.getGlyphOrder()
     cap_norm, lower_y_scale = scales
 
-    # Synthesized/chimeric replacement glyphs for designs Spectral cannot
-    # approximate or does not contain (&, @, %, Ω, α, β, ・). They are registered
-    # unconditionally so the title font alone draws every glyph in card names.
+    # Chimeric replacement glyphs (title-glyph-overrides.json): bespoke Series-10
+    # title geometry for glyphs outside the base face, plus Noto Serif Greek
+    # symbols (Ω, α, β) and a centred middle dot (・). Registered unconditionally
+    # so the title font alone draws every glyph in card names.
     override_glyphs: dict[str, object] = {}
     if overrides:
         for ch, data in overrides.get("glyphs", {}).items():
@@ -624,8 +628,8 @@ def build_title_font(
         x_offset = x_min_base * (1.0 - extra_x) + shift
         y_offset = 0.0
 
-        # Reference-calibrated bounding boxes for digits and punctuation so they sit
-        # on the baseline/cap-height grid and fill their advances like the card face.
+        # Design-target bounding boxes for digits and punctuation so they sit on
+        # the baseline/cap-height grid and fill their advances like the card face.
         if bounds_pen.bounds:
             bx0 = bounds_pen.bounds[0] * x_scale + x_offset
             bx1 = bounds_pen.bounds[2] * x_scale + x_offset
@@ -730,9 +734,9 @@ def build_title_font(
         os2_weight=500,
         bold=None,
     )
-    # The reference Series-10 title face has no GSUB/GPOS layout tables. Drop the
-    # inherited Spectral kerning/ligature tables so Chromium uses the exact calibrated
-    # hmtx advances (matching the Rust title layout model) with no kerning surprises.
+    # The Series-10 title layout uses no GSUB/GPOS features. Drop the inherited
+    # Spectral kerning/ligature tables so Chromium uses the exact hmtx advances
+    # (matching the Rust title layout model) with no kerning surprises.
     strip_tables(font, ("GPOS", "GSUB", "GDEF"))
     save_woff2(font, out_path)
 

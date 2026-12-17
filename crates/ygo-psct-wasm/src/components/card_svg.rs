@@ -1741,7 +1741,7 @@ mod tests {
         use ygo_psct_core::svg_card::{compute_title_width_and_scale, title_char_advance};
 
         // YGOCardTitle metrics at TITLE_FONT_SIZE_PX=60, horizontally condensed 0.82,
-        // calibrated against the Series-10 title advance grid (all glyphs bundled in font)
+        // designed to the Series-10 title advance grid (all glyphs bundled in font)
         assert!((title_char_advance('@') - 46.51).abs() < 1e-2);
         assert!((title_char_advance('*') - 33.47).abs() < 1e-2);
         assert!((title_char_advance('{') - 33.04).abs() < 1e-2);

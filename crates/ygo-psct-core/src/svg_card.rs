@@ -793,6 +793,8 @@ fn title_char_advance_em(ch: char) -> f32 {
         // Greek symbols not present in the title face use Noto Serif Greek fallback metrics.
         'α' => 0.639,
         'β' => 0.570,
+        // Katakana middle dot used as a separator in Reactor card titles (browser fallback glyph).
+        '・' => 1.000,
         _ => 1.000,
     }
 }

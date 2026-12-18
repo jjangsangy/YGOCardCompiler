@@ -61,6 +61,16 @@ cp -rf source dest          # NOT: cp -r source dest
 **Forbidden Shell Heredoc File Writes (`cat <<EOF`)**:
 - **Never use `cat <<'EOF' > ...` or `cat <<EOF > ...` heredoc patterns** in terminal commands to create or overwrite files (e.g., `cat <<'EOF' > Cargo.toml`). Always use dedicated file tools (`write_file`, `edit_file`, `create_directory`) instead of shell heredoc redirection.
 
+## Context Hygiene: Be Careful With Large Files & Command Output
+
+- **Tool output is limited to ~16k**: Terminal/tool output is capped at about 16k, so `cat`-ing or piping a large command can silently truncate output (and waste context). Avoid `cat`, `sed -n '1,$p'`, or similar on large files; when output might be large, bound it first.
+- **Large files may be read only when genuinely necessary**: Avoid loading huge source, generated, vendored, or binary artifacts into context by default. Known huge files include `web/styles.css` (~478 KB), `web/index.html` (~62 KB), `web/src/storage-cache.ts` (~4,287 lines), `web/src/main.ts` (~1,602 lines), `web/src/art-pointer.ts` (~1,382 lines), `web/src/pkg/*` (generated wasm-bindgen/WASM), `web/public/data/*`, `web/dist/*`, `data/*`, large Cargo artifacts under `target/`, `Cargo.lock`, `web/bun.lock`, minified bundles, and large logs/reports. Reading an entire file is permitted when you truly need the full context, but understand the context and output limits and prefer targeted access.
+- **Size and locate first**: Use `ls -lh` / `wc -l` / `rg -c` to gauge size, then `rg` or `find_path` to locate the exact symbols or line ranges you need.
+- **Navigate with outlines and bounded reads**: When `read_file` returns a file outline for a large file, use it and read only the targeted `start_line`/`end_line` ranges; do not retry without line bounds. Use `read_file` with line ranges when only specific areas matter.
+- **Bound command output**: Prefer `head_lines`/`tail_lines`, `rg -n ... | head`, `--limit <N>`, `--summary`, or nextest fail-only flags. For Beads tickets and reports, export to a gitignored file (`target/beads-tickets/<id>.md`) and read only relevant sections.
+- **Never dump generated or binary assets**: Do not print `cards-index.bin`, `popularity.bin`, `manifest.json`, `.pack` files, `.wasm`, `.zst`, HTML reports, or screenshots as text. Inspect metadata/headers/selected byte ranges only if strictly necessary.
+- **Distinguish vendor/build trees from scratch space**: Avoid casually traversing vendor/build trees (`web/node_modules/`, `web/dist/`, `web/src/pkg/`). `target/` is intentionally used as a gitignored scratch disk for uncommitted work (reports, tickets, visual checks, backups, build artifacts), so target specific paths inside it rather than scanning or dumping its huge Cargo artifacts.
+
 ## Language Understanding & Forbidden Brittle `contains` Patterns
 
 - **Never Write Brittle Keyword-Presence (`contains`) Heuristics**: Code in both `crates/` and `tests/` must **never** use `.contains(...)` / `!lower.contains(...)` chains—or any pattern in the same category (unanchored keyword-bag checks, substring exclusion sieves over sentences/clauses, or scanning a whole sentence for a word and hoping it carries a specific role)—to infer meaning, clause roles, or domain constraints.

@@ -40,6 +40,7 @@ import {
   type PictureImgLike,
   type PictureSourceLike,
   resolveBootMode,
+  resolveInitialBrowseQuery,
   resolveLoaderKeyAction,
   shouldDismissLoaderOnBackdropClick,
   shouldInterceptLinkClick,
@@ -509,6 +510,9 @@ describe("home-bridge routing helpers", () => {
     assert.equal(isHomePath("/bootcamp/glossary"), false);
 
     assert.equal(resolveBootMode("/"), "home");
+    assert.equal(resolveBootMode("/", ""), "home");
+    assert.equal(resolveBootMode("/", "?q="), "home");
+    assert.equal(resolveBootMode("/", "?q=dragoon"), "app");
     assert.equal(resolveBootMode("/index.html"), "home");
     assert.equal(resolveBootMode("/card/37818794"), "app");
     assert.equal(resolveBootMode("/browse"), "app");
@@ -517,13 +521,25 @@ describe("home-bridge routing helpers", () => {
     assert.equal(resolveBootMode("/bootcamp/glossary"), "app");
   });
 
-  it("builds clean browse URLs from topbar search queries", () => {
-    assert.equal(buildBrowseSearchUrl(""), "/browse");
-    assert.equal(buildBrowseSearchUrl("   "), "/browse");
-    assert.equal(buildBrowseSearchUrl("dragoon"), "/browse?q=dragoon");
+  it("resolves the initial Card Browser overlay query from Home and legacy /browse URLs", () => {
+    assert.equal(resolveInitialBrowseQuery("/", ""), null);
+    assert.equal(resolveInitialBrowseQuery("/", "?q="), null);
+    assert.equal(resolveInitialBrowseQuery("/", "?q=dragoon"), "dragoon");
+    assert.equal(resolveInitialBrowseQuery("/browse", ""), "");
+    assert.equal(
+      resolveInitialBrowseQuery("/browse", "?q=labrynth"),
+      "labrynth",
+    );
+    assert.equal(resolveInitialBrowseQuery("/card/37818794", "?q=x"), null);
+  });
+
+  it("builds clean Home search URLs from topbar search queries", () => {
+    assert.equal(buildBrowseSearchUrl(""), "/");
+    assert.equal(buildBrowseSearchUrl("   "), "/");
+    assert.equal(buildBrowseSearchUrl("dragoon"), "/?q=dragoon");
     assert.equal(
       buildBrowseSearchUrl("  Red-Eyes Dark Dragoon  "),
-      "/browse?q=Red-Eyes%20Dark%20Dragoon",
+      "/?q=Red-Eyes%20Dark%20Dragoon",
     );
   });
 
@@ -895,7 +911,12 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       topbar.includes('<span class="brand-title">YGO Card Compiler</span>'),
       "#boot-topbar must display the YGO Card Compiler brand title",
     );
-    assert.ok(topbar.includes('href="/browse"'));
+    assert.ok(
+      topbar.includes('id="boot-browse-btn"') &&
+        topbar.includes('href="/"') &&
+        topbar.includes("data-open-browse"),
+      "#boot-browse-btn must open the Card Browser overlay from Home without a /browse route",
+    );
     assert.ok(
       topbar.includes('id="boot-bootcamp-btn"') &&
         topbar.includes('href="/bootcamp"'),
@@ -935,13 +956,13 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       "#boot-topbar search input must include the muted / keycap hint",
     );
 
-    // Verify main.ts wires mousedown + click on #boot-search-input to open /browse directly
+    // Verify main.ts wires mousedown + click on #boot-search-input to open the Card Browser overlay directly
     assert.ok(
       mainTs.includes("openCardBrowserFromBootSearch") &&
         mainTs.includes('searchInput.addEventListener("mousedown"') &&
         mainTs.includes('searchInput.addEventListener("click"') &&
         mainTs.includes("bootTopbar.remove()"),
-      "main.ts must open /browse on #boot-search-input mousedown/click and remove #boot-topbar once Dioxus mounts",
+      "main.ts must open the Card Browser overlay on #boot-search-input mousedown/click and remove #boot-topbar once Dioxus mounts",
     );
   });
 
@@ -2394,7 +2415,6 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     const sitemapXml = fs.readFileSync(sitemapPath, "utf8");
     for (const loc of [
       "https://ygocardcompiler.site/",
-      "https://ygocardcompiler.site/browse",
       "https://ygocardcompiler.site/bootcamp",
       "https://ygocardcompiler.site/studio",
     ]) {
@@ -2403,6 +2423,10 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
         `sitemap.xml must include ${loc}`,
       );
     }
+    assert.ok(
+      !sitemapXml.includes("https://ygocardcompiler.site/browse"),
+      "sitemap.xml must not advertise the removed /browse route",
+    );
 
     assert.ok(
       html.includes('<link rel="canonical" href="https://ygocardcompiler.site/" />'),

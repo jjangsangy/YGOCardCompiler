@@ -4873,7 +4873,7 @@ mod tests {
             );
             assert!(
                 ex_caps.effective_monster_frame_options(&ex_f).is_empty(),
-                "Exosister /browse {cat:?} leaked tautological frame options"
+                "Exosister Card Browser {cat:?} leaked tautological frame options"
             );
         }
 

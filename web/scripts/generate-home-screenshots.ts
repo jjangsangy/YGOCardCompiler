@@ -337,7 +337,7 @@ export const HOME_SCREENSHOT_MANIFEST: readonly HomeScreenshotSpec[] = [
   {
     stem: "card-browser",
     outSubdir: "dragoon",
-    route: "/browse?q=red-eyes",
+    route: "/?q=red-eyes",
     wideHiDpi: false,
     hideTopbar: true,
     extraCss: CARD_BROWSER_CAPTURE_CSS,
@@ -659,7 +659,7 @@ export function buildThemeScreenshotSpecs(
     {
       stem: "card-browser",
       outSubdir: subdir,
-      route: `/browse?q=${encodeURIComponent(config.browserQuery)}`,
+      route: `/?q=${encodeURIComponent(config.browserQuery)}`,
       wideHiDpi: false,
       hideTopbar: true,
       extraCss: CARD_BROWSER_CAPTURE_CSS,

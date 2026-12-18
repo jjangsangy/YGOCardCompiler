@@ -17,6 +17,7 @@ import {
   isHomeSaveDataEnabled,
   pickNextHomeChapterIndex,
   resolveBootMode,
+  resolveInitialBrowseQuery,
   resolveLoaderKeyAction,
   resolveStaticHomeShortcut,
   shouldDismissLoaderOnBackdropClick,
@@ -95,6 +96,8 @@ let inflightMountPromise: Promise<void> | null = null;
 let appMounted = false;
 let artSwScheduled = false;
 let pendingOpenShortcutsOnMount = false;
+let pendingOpenBrowseQuery: string | null = null;
+let openingBrowseOnMount = false;
 let cancelDeferredPreload: (() => void) | null = null;
 let loaderDismissedToHome = false;
 let homeImagesReadyPromise: Promise<void> = Promise.resolve();
@@ -705,6 +708,11 @@ export function mountAppWithPreloadedIndex(
       pendingOpenShortcutsOnMount = false;
       storageCache.setPendingOpenShortcutsModal(true);
     }
+    if (pendingOpenBrowseQuery !== null && !loaderDismissedToHome) {
+      storageCache.setPendingOpenBrowseModal(pendingOpenBrowseQuery);
+      pendingOpenBrowseQuery = null;
+      openingBrowseOnMount = true;
+    }
 
     try {
       mount_dioxus_app(indexRes.bytes, resolvedPopularityBytes ?? undefined);
@@ -743,16 +751,15 @@ export function mountAppWithPreloadedIndex(
       bootTopbar.remove();
     }
     const mountedOnHome = isHomePath(window.location.pathname);
-    document.documentElement.dataset.route = mountedOnHome ? "home" : "app";
-    document.documentElement.dataset.boot = mountedOnHome ? "home" : "app";
+    const showHomeLanding = mountedOnHome && !openingBrowseOnMount;
+    document.documentElement.dataset.route = showHomeLanding ? "home" : "app";
+    document.documentElement.dataset.boot = showHomeLanding ? "home" : "app";
     const homeLanding = document.getElementById("home-landing");
     if (homeLanding) {
-      homeLanding.hidden = !mountedOnHome;
+      homeLanding.hidden = !showHomeLanding;
     }
     setLoaderVisualState("hidden");
-    if (window.location.pathname === "/browse") {
-      storageCache.focusExplorerSearchInput();
-    }
+    openingBrowseOnMount = false;
     if (pendingOpenShortcutsOnMount && !wasDismissedToHome) {
       pendingOpenShortcutsOnMount = false;
       const openBtn = document.getElementById("open-shortcuts-btn");
@@ -799,16 +806,39 @@ export function dismissLoaderToHome(
   }
 
   pendingOpenShortcutsOnMount = false;
+  pendingOpenBrowseQuery = null;
+  openingBrowseOnMount = false;
   loaderDismissedToHome = true;
 
   // Blur before returning to Home so focus cannot bounce onto
-  // `#boot-search-input` and immediately reopen `/browse`.
+  // `#boot-search-input` and immediately reopen the Card Browser.
   if (document.activeElement instanceof HTMLElement) {
     document.activeElement.blur();
   }
 
   setLoaderVisualState("hidden");
   setStaticHomeElementsVisible(true);
+}
+
+function openCardBrowserFromStaticHome(rawQuery = ""): void {
+  if (appMounted) {
+    const openBtn = document.getElementById("open-browser-btn");
+    if (openBtn instanceof HTMLElement) {
+      openBtn.click();
+    }
+    return;
+  }
+
+  const trimmed = rawQuery.trim();
+  const targetUrl = buildBrowseSearchUrl(trimmed);
+  pendingOpenBrowseQuery = trimmed;
+  pendingOpenShortcutsOnMount = false;
+  loaderDismissedToHome = false;
+  const currentUrl = `${window.location.pathname}${window.location.search}`;
+  if (currentUrl !== targetUrl) {
+    window.history.replaceState(null, "", targetUrl);
+  }
+  void mountAppWithPreloadedIndex();
 }
 
 export function navigateFromStaticHome(href: string): void {
@@ -820,11 +850,21 @@ export function navigateFromStaticHome(href: string): void {
   }
 
   const parsed = new URL(href, window.location.origin);
+  const initialBrowseQuery = resolveInitialBrowseQuery(
+    parsed.pathname,
+    parsed.search,
+  );
+  if (initialBrowseQuery !== null) {
+    openCardBrowserFromStaticHome(initialBrowseQuery);
+    return;
+  }
+
   if (isHomePath(parsed.pathname)) {
     if (window.location.pathname !== "/" || window.location.search) {
       window.history.pushState(null, "", "/");
     }
     pendingOpenShortcutsOnMount = false;
+    pendingOpenBrowseQuery = null;
     loaderDismissedToHome = Boolean(inflightMountPromise);
     setStaticHomeElementsVisible(true);
     setLoaderVisualState("hidden");
@@ -834,6 +874,7 @@ export function navigateFromStaticHome(href: string): void {
 
   const cameFromStaticHome = document.documentElement.dataset.boot === "home";
   const nextHref = `${parsed.pathname}${parsed.search}`;
+  pendingOpenBrowseQuery = null;
   window.history.pushState(null, "", nextHref);
   if (!cameFromStaticHome) {
     setStaticHomeElementsVisible(false);
@@ -851,15 +892,7 @@ function wireBootTopbarAndHomeLinks(): void {
     if (searchInput) {
       searchInput.blur();
     }
-    if (
-      !appMounted &&
-      inflightMountPromise &&
-      window.location.pathname === "/browse"
-    ) {
-      return;
-    }
-    const targetUrl = buildBrowseSearchUrl(searchInput?.value ?? "");
-    navigateFromStaticHome(targetUrl);
+    openCardBrowserFromStaticHome(searchInput?.value ?? "");
   };
 
   if (searchInput) {
@@ -950,6 +983,10 @@ function wireBootTopbarAndHomeLinks(): void {
       return;
     }
     event.preventDefault();
+    if (anchor.hasAttribute("data-open-browse")) {
+      openCardBrowserFromStaticHome("");
+      return;
+    }
     navigateFromStaticHome(href);
   };
 
@@ -967,10 +1004,26 @@ function wireBootTopbarAndHomeLinks(): void {
     if (appMounted) {
       return;
     }
-    const mode = resolveBootMode(window.location.pathname);
+    const initialBrowseQuery = resolveInitialBrowseQuery(
+      window.location.pathname,
+      window.location.search,
+    );
+    const isLegacyBrowse = window.location.pathname === "/browse";
+    if (isLegacyBrowse) {
+      window.history.replaceState(
+        null,
+        "",
+        buildBrowseSearchUrl(initialBrowseQuery ?? ""),
+      );
+    }
+    const mode = isLegacyBrowse
+      ? "app"
+      : resolveBootMode(window.location.pathname, window.location.search);
     if (mode === "home") {
+      pendingOpenBrowseQuery = null;
       dismissLoaderToHome({ fromPopstate: true });
     } else {
+      pendingOpenBrowseQuery = initialBrowseQuery;
       setStaticHomeElementsVisible(false);
       void mountAppWithPreloadedIndex();
     }
@@ -1575,7 +1628,22 @@ function bootstrapApp(): void {
       dismissLoaderToHome,
     };
 
-    const bootMode = resolveBootMode(window.location.pathname);
+    const initialBrowseQuery = resolveInitialBrowseQuery(
+      window.location.pathname,
+      window.location.search,
+    );
+    let bootMode = resolveBootMode(window.location.pathname, window.location.search);
+    if (window.location.pathname === "/browse") {
+      window.history.replaceState(
+        null,
+        "",
+        buildBrowseSearchUrl(initialBrowseQuery ?? ""),
+      );
+      pendingOpenBrowseQuery = initialBrowseQuery ?? "";
+      bootMode = "app";
+    } else if (bootMode === "app" && initialBrowseQuery !== null) {
+      pendingOpenBrowseQuery = initialBrowseQuery;
+    }
     const hasStaticHomeLanding = Boolean(
       document.getElementById("home-landing"),
     );

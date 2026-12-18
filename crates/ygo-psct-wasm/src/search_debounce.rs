@@ -16,29 +16,23 @@ fn replace_str_buf(buf: &mut String, next: &str) {
 ///Separates immediate `<input>` echo (`draft_query`) from expensive corpus filtering and
 /// router/session persistence (`committed_query`), tracks a monotonic `seq` generation token
 /// to cancel stale timers, and distinguishes self-originated route commits from external
-/// browser navigation (Back/Forward, cold load `/browse?q=...`, modal close).
+/// browser navigation (Back/Forward, cold load `/?q=...`, modal close).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDebounceState {
     draft_query: String,
     committed_query: String,
     last_observed_route_query: String,
-    last_observed_route_page: usize,
-    pending_route_commit: Option<(String, usize)>,
+    pending_route_commit: Option<String>,
     was_overlay_open: bool,
     seq: u64,
 }
 
 impl SearchDebounceState {
-    pub fn new(overlay_is_open: bool, initial_query: &str, initial_requested_page: usize) -> Self {
+    pub fn new(overlay_is_open: bool, initial_query: &str) -> Self {
         Self {
             draft_query: initial_query.to_string(),
             committed_query: initial_query.to_string(),
             last_observed_route_query: initial_query.to_string(),
-            last_observed_route_page: if overlay_is_open {
-                initial_requested_page
-            } else {
-                0
-            },
             pending_route_commit: None,
             was_overlay_open: overlay_is_open,
             seq: 0,
@@ -123,31 +117,18 @@ impl SearchDebounceState {
     /// Returns `true` when `sync_from_route` needs to mutate internal route-tracking state,
     /// allowing callers to avoid `Signal::write()` during steady-state renders.
     #[inline]
-    pub fn needs_route_sync(
-        &self,
-        overlay_is_open: bool,
-        route_query: &str,
-        requested_page: usize,
-    ) -> bool {
+    pub fn needs_route_sync(&self, overlay_is_open: bool, route_query: &str) -> bool {
         self.was_overlay_open != overlay_is_open
             || self
                 .pending_route_commit
-                .as_ref()
-                .is_some_and(|(q, p)| q == route_query && *p == requested_page)
+                .as_deref()
+                .is_some_and(|q| q == route_query)
             || route_query != self.last_observed_route_query
-            || (self.was_overlay_open
-                && overlay_is_open
-                && requested_page != self.last_observed_route_page)
     }
 
     /// Synchronizes state with Dioxus Router transitions without clobbering active typing or
     /// triggering loading flashes on Browser Back/Forward, cold loads, or modal close/reopen.
-    pub fn sync_from_route(
-        &mut self,
-        overlay_is_open: bool,
-        route_query: &str,
-        requested_page: usize,
-    ) {
+    pub fn sync_from_route(&mut self, overlay_is_open: bool, route_query: &str) {
         let was_open = self.was_overlay_open;
         let closing_overlay = was_open && !overlay_is_open;
         let opening_overlay = !was_open && overlay_is_open;
@@ -156,7 +137,6 @@ impl SearchDebounceState {
         if closing_overlay {
             self.pending_route_commit = None;
             replace_str_buf(&mut self.last_observed_route_query, route_query);
-            self.last_observed_route_page = 0;
             replace_str_buf(&mut self.draft_query, route_query);
             replace_str_buf(&mut self.committed_query, route_query);
             self.seq = self.seq.wrapping_add(1);
@@ -165,26 +145,21 @@ impl SearchDebounceState {
 
         if self
             .pending_route_commit
-            .as_ref()
-            .is_some_and(|(q, p)| q == route_query && *p == requested_page)
+            .as_deref()
+            .is_some_and(|q| q == route_query)
         {
             self.pending_route_commit = None;
             replace_str_buf(&mut self.last_observed_route_query, route_query);
-            self.last_observed_route_page = if overlay_is_open { requested_page } else { 0 };
             return;
         }
 
         if opening_overlay && route_query == self.last_observed_route_query {
-            self.last_observed_route_page = requested_page;
             return;
         }
 
-        if route_query != self.last_observed_route_query
-            || (was_open && overlay_is_open && requested_page != self.last_observed_route_page)
-        {
+        if route_query != self.last_observed_route_query {
             self.pending_route_commit = None;
             replace_str_buf(&mut self.last_observed_route_query, route_query);
-            self.last_observed_route_page = if overlay_is_open { requested_page } else { 0 };
             replace_str_buf(&mut self.draft_query, route_query);
             replace_str_buf(&mut self.committed_query, route_query);
             self.seq = self.seq.wrapping_add(1);
@@ -192,15 +167,10 @@ impl SearchDebounceState {
     }
 
     fn update_pending_route_commit(&mut self) {
-        if self.committed_query != self.last_observed_route_query
-            || (self.was_overlay_open && self.last_observed_route_page != 0)
-        {
+        if self.committed_query != self.last_observed_route_query {
             match &mut self.pending_route_commit {
-                Some((buf, page)) => {
-                    replace_str_buf(buf, &self.committed_query);
-                    *page = 0;
-                }
-                None => self.pending_route_commit = Some((self.committed_query.clone(), 0)),
+                Some(buf) => replace_str_buf(buf, &self.committed_query),
+                None => self.pending_route_commit = Some(self.committed_query.clone()),
             }
         } else {
             self.pending_route_commit = None;
@@ -379,7 +349,7 @@ mod tests {
 
     #[test]
     fn rapid_keystroke_burst_rejects_stale_tokens_and_commits_only_latest() {
-        let mut state = SearchDebounceState::new(true, "", 0);
+        let mut state = SearchDebounceState::new(true, "");
         assert!(!state.is_pending());
         assert_eq!(state.draft_query(), "");
         assert_eq!(state.committed_query(), "");
@@ -420,7 +390,7 @@ mod tests {
 
     #[test]
     fn typing_back_to_committed_query_clears_pending_immediately_and_cancels_prior_timer() {
-        let mut state = SearchDebounceState::new(true, "dark", 0);
+        let mut state = SearchDebounceState::new(true, "dark");
         let t_added = state
             .edit("darkx")
             .expect("adding character should become pending");
@@ -445,7 +415,7 @@ mod tests {
 
     #[test]
     fn immediate_flush_and_set_immediate_commit_synchronously_and_cancel_timers() {
-        let mut state = SearchDebounceState::new(true, "", 0);
+        let mut state = SearchDebounceState::new(true, "");
         let t_pending = state.edit("blue-eyes").unwrap();
         assert!(state.is_pending());
 
@@ -472,10 +442,10 @@ mod tests {
 
     #[test]
     fn route_sync_handles_cold_load_back_forward_topbar_handoff_and_self_commits() {
-        // 1. Cold load onto `/browse?q=labrynth` starts settled with zero loading flash
-        let mut state = SearchDebounceState::new(true, "labrynth", 0);
+        // 1. Cold load onto `/?q=labrynth` starts settled with zero loading flash
+        let mut state = SearchDebounceState::new(true, "labrynth");
         assert!(!state.is_pending());
-        assert!(!state.needs_route_sync(true, "labrynth", 0));
+        assert!(!state.needs_route_sync(true, "labrynth"));
 
         // 2. Self-originated debounce commit sets `pending_route_commit`:
         //    - If AppShell renders before `nav.replace` lands, draft/committed are preserved.
@@ -487,23 +457,23 @@ mod tests {
         );
 
         // Pre-router-landing check: route still says `"labrynth"`
-        assert!(!state.needs_route_sync(true, "labrynth", 0));
+        assert!(!state.needs_route_sync(true, "labrynth"));
         assert_eq!(state.committed_query(), "sky striker");
 
-        // User immediately types `" ace"` while `nav.replace("/browse?q=sky%20striker")` lands
+        // User immediately types `" ace"` while `nav.replace("/?q=sky%20striker")` lands
         let tok2 = state.edit("sky striker ace").unwrap();
-        assert!(state.needs_route_sync(true, "sky striker", 0));
-        state.sync_from_route(true, "sky striker", 0);
-        assert!(!state.needs_route_sync(true, "sky striker", 0));
+        assert!(state.needs_route_sync(true, "sky striker"));
+        state.sync_from_route(true, "sky striker");
+        assert!(!state.needs_route_sync(true, "sky striker"));
         assert_eq!(state.draft_query(), "sky striker ace");
         assert_eq!(state.committed_query(), "sky striker");
         assert!(state.is_pending());
         assert!(state.can_commit(tok2));
 
-        // 3. Browser Back navigation to `/browse?q=labrynth` overrides immediately without loading flash
-        assert!(state.needs_route_sync(true, "labrynth", 0));
-        state.sync_from_route(true, "labrynth", 0);
-        assert!(!state.needs_route_sync(true, "labrynth", 0));
+        // 3. Browser Back navigation to `/?q=labrynth` overrides immediately without loading flash
+        assert!(state.needs_route_sync(true, "labrynth"));
+        state.sync_from_route(true, "labrynth");
+        assert!(!state.needs_route_sync(true, "labrynth"));
         assert!(!state.is_pending());
         assert_eq!(state.draft_query(), "labrynth");
         assert_eq!(state.committed_query(), "labrynth");
@@ -512,21 +482,21 @@ mod tests {
         // 4. Closing modal while a keystroke is pending cancels the timer and syncs to route `q`
         let tok_before_esc = state.edit("abandoned query").unwrap();
         assert!(state.is_pending());
-        assert!(state.needs_route_sync(false, "labrynth", 0));
-        state.sync_from_route(false, "labrynth", 0);
-        assert!(!state.needs_route_sync(false, "labrynth", 0));
+        assert!(state.needs_route_sync(false, "labrynth"));
+        state.sync_from_route(false, "labrynth");
+        assert!(!state.needs_route_sync(false, "labrynth"));
         assert!(!state.is_pending());
         assert_eq!(state.draft_query(), "labrynth");
         assert_eq!(state.committed_query(), "labrynth");
         assert!(!state.can_commit(tok_before_esc));
 
-        // 5. Topbar `#card-search-input` handoff (even onto remembered `page=2`):
-        //    first character typed while closed seeds `draft_query` and opens `/browse?q=labrynth&page=2`
+        // 5. Topbar `#card-search-input` handoff:
+        //    first character typed while closed seeds `draft_query` and opens the overlay
         //    without losing the typed character!
         let tok_handoff = state.edit("labryntha").unwrap();
-        assert!(state.needs_route_sync(true, "labrynth", 2));
-        state.sync_from_route(true, "labrynth", 2);
-        assert!(!state.needs_route_sync(true, "labrynth", 2));
+        assert!(state.needs_route_sync(true, "labrynth"));
+        state.sync_from_route(true, "labrynth");
+        assert!(!state.needs_route_sync(true, "labrynth"));
         assert!(state.is_pending());
         assert_eq!(state.draft_query(), "labryntha");
         assert_eq!(state.committed_query(), "labrynth");
@@ -534,59 +504,58 @@ mod tests {
             state.commit_if_current(tok_handoff),
             Some("labryntha".to_string())
         );
-        assert!(state.needs_route_sync(true, "labryntha", 0));
-        state.sync_from_route(true, "labryntha", 0);
-        assert!(!state.needs_route_sync(true, "labryntha", 0));
+        assert!(state.needs_route_sync(true, "labryntha"));
+        state.sync_from_route(true, "labryntha");
+        assert!(!state.needs_route_sync(true, "labryntha"));
     }
 
     #[test]
-    fn same_query_multi_page_back_forward_during_active_burst_syncs_and_cancels_timers() {
-        // Start on `/browse` (`q=""`, `page=0`)
-        let mut state = SearchDebounceState::new(true, "", 0);
-        assert!(!state.needs_route_sync(true, "", 0));
+    fn route_query_back_forward_during_active_burst_syncs_and_cancels_timers() {
+        // Start with empty query
+        let mut state = SearchDebounceState::new(true, "");
+        assert!(!state.needs_route_sync(true, ""));
 
-        // Paginate forward to `/browse?q=&page=1` (`q` remains `""`)
-        assert!(state.needs_route_sync(true, "", 1));
-        state.sync_from_route(true, "", 1);
-        assert!(!state.needs_route_sync(true, "", 1));
-        assert!(!state.is_pending());
-
-        // Type `"magician"` burst on page 1
+        // Type `"magician"` burst
         let t1 = state.edit("mag").unwrap();
         let t2 = state.edit("magician").unwrap();
         assert!(state.is_pending());
         assert_eq!(state.draft_query(), "magician");
         assert_eq!(state.committed_query(), "");
-        // Steady-state render on `/browse?q=&page=1` must NOT trigger route sync or clobber draft
-        assert!(!state.needs_route_sync(true, "", 1));
+        // Steady-state render must NOT trigger route sync or clobber draft
+        assert!(!state.needs_route_sync(true, ""));
 
-        // Invoke Browser Back (`history.back()`) to `/browse?q=&page=0` within the debounce window
-        assert!(state.needs_route_sync(true, "", 0));
-        state.sync_from_route(true, "", 0);
-        assert!(!state.needs_route_sync(true, "", 0));
+        // Invoke Browser Back within the debounce window to empty query (same as observed route)
+        assert!(!state.needs_route_sync(true, ""));
+        assert!(state.is_pending());
+        assert_eq!(state.draft_query(), "magician");
+
+        // External route query change (e.g. Back to a real page query) overrides immediately
+        assert!(state.needs_route_sync(true, "labrynth"));
+        state.sync_from_route(true, "labrynth");
+        assert!(!state.needs_route_sync(true, "labrynth"));
         assert!(!state.is_pending());
-        assert_eq!(state.draft_query(), "");
-        assert_eq!(state.committed_query(), "");
+        assert_eq!(state.draft_query(), "labrynth");
+        assert_eq!(state.committed_query(), "labrynth");
 
-        // When in-flight timers from page 1 wake up later, they must be cancelled cleanly
+        // In-flight timers from before the navigation must be cancelled cleanly
         for stale in [t1, t2] {
             assert!(!state.can_commit(stale));
             assert_eq!(state.commit_if_current(stale), None);
         }
-        assert_eq!(state.draft_query(), "");
-        assert_eq!(state.committed_query(), "");
+        assert_eq!(state.draft_query(), "labrynth");
+        assert_eq!(state.committed_query(), "labrynth");
 
-        // Now start typing on page 0 and invoke Browser Forward (`history.forward()`) to `/browse?q=&page=1`
-        let t3 = state.edit("dragon").unwrap();
+        // Type again and then close the overlay -> pending draft cancels and syncs back to route q
+        let tok3 = state.edit("dragon").unwrap();
         assert!(state.is_pending());
-        assert!(state.needs_route_sync(true, "", 1));
-        state.sync_from_route(true, "", 1);
-        assert!(!state.needs_route_sync(true, "", 1));
+        assert!(state.needs_route_sync(false, "labrynth"));
+        state.sync_from_route(false, "labrynth");
+        assert!(!state.needs_route_sync(false, "labrynth"));
         assert!(!state.is_pending());
-        assert_eq!(state.draft_query(), "");
-        assert_eq!(state.committed_query(), "");
-        assert!(!state.can_commit(t3));
-        assert_eq!(state.commit_if_current(t3), None);
+        assert_eq!(state.draft_query(), "labrynth");
+        assert_eq!(state.committed_query(), "labrynth");
+        assert!(!state.can_commit(tok3));
+        assert_eq!(state.commit_if_current(tok3), None);
     }
 
     #[test]

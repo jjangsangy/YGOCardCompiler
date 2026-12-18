@@ -286,7 +286,7 @@ Instead of shipping static raster scans or imperative `innerHTML` string concate
 ### Hosting Constraints
 - GitHub Pages is free, fronted by Fastly CDN, and limits the site to **1 GB total / 100 MB per file**.
 - GitHub Pages does **not** support custom response headers (`Cache-Control`, `_headers`, etc.); default HTTP caching is short-lived, so durable caching policy must live in the Service Worker / Cache Storage / IndexedDB layers.
-- `web/index.html` and `web/dist/404.html` are byte-identical: SPA deep links such as `/browse`, `/studio`, and `/bootcamp` render from `404.html` (HTTP 404 on direct navigation). Offline shell/navigation handling is not yet implemented.
+- `web/index.html` and `web/dist/404.html` are byte-identical: SPA deep links such as `/card/37818794`, `/studio`, and `/bootcamp` render from `404.html` (HTTP 404 on direct navigation). Offline shell/navigation handling is not yet implemented.
 - Deploys are produced by `.github/workflows/sync-cards.yml` (weekly + on push), which runs `sync-assets`, `bun run build:wasm`, and `bun run build` before uploading `web/dist`.
 
 ### Current File Layout on GitHub Pages (`web/dist`)

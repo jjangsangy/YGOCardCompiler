@@ -5,8 +5,32 @@ export function isHomePath(pathname: string): boolean {
   return normalized === "/" || normalized === "/index.html";
 }
 
-export function resolveBootMode(pathname: string): BootMode {
-  return isHomePath(pathname) ? "home" : "app";
+export function resolveBootMode(pathname: string, search = ""): BootMode {
+  if (!isHomePath(pathname)) {
+    return "app";
+  }
+  const q = (new URLSearchParams(search).get("q") ?? "").trim();
+  return q ? "app" : "home";
+}
+
+/**
+ * Resolves the initial Card Browser deep-link query for cold boot:
+ * - Legacy `/browse?...` URLs open the browser (empty string opens with no query).
+ * - Home `/?q=...` URLs open the browser with the supplied query.
+ * - Plain Home `/` returns `null` (static landing page).
+ */
+export function resolveInitialBrowseQuery(
+  pathname: string,
+  search: string,
+): string | null {
+  const query = (new URLSearchParams(search).get("q") ?? "").trim();
+  if (pathname === "/browse") {
+    return query;
+  }
+  if (isHomePath(pathname) && query) {
+    return query;
+  }
+  return null;
 }
 
 export type StaticHomeShortcutAction =
@@ -112,9 +136,9 @@ export function shouldDismissLoaderOnBackdropClick(
 export function buildBrowseSearchUrl(rawQuery: string): string {
   const trimmed = rawQuery.trim();
   if (!trimmed) {
-    return "/browse";
+    return "/";
   }
-  return `/browse?q=${encodeURIComponent(trimmed)}`;
+  return `/?q=${encodeURIComponent(trimmed)}`;
 }
 
 export interface ClickEventLike {
@@ -146,7 +170,7 @@ export interface AnchorLike {
 }
 
 /**
- * Extracts a clean internal SPA path (e.g. `"/browse"`, `"/studio"`, `"/browse?q=dragoon"`)
+ * Extracts a clean internal SPA path (e.g. `"/studio"`, `"/card/37818794"`, `"/?q=dragoon"`)
  * from an anchor element, returning `null` for external URLs, hash-only links, new-tab
  * targets, or download links.
  */

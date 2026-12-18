@@ -508,7 +508,7 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
     }
     assert!(
         app_rs.contains("explorer-sort-select") && app_rs.contains("explorer-sort-dir-btn"),
-        "app.rs must render sort dropdown and direction toggle in /browse"
+        "app.rs must render sort dropdown and direction toggle in the Card Browser overlay"
     );
 
     let rate_limiter_rs =

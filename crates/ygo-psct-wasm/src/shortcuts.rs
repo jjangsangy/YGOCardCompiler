@@ -423,7 +423,7 @@ pub enum ActiveWorkspaceView {
 }
 
 impl ActiveWorkspaceView {
-    pub fn from_route(route: &Route, fallback_tab: WorkspaceTab, is_card_not_found: bool) -> Self {
+    pub fn from_route(route: &Route, _fallback_tab: WorkspaceTab, is_card_not_found: bool) -> Self {
         if is_card_not_found {
             return Self::Other;
         }
@@ -436,7 +436,6 @@ impl ActiveWorkspaceView {
             Route::Card { .. } | Route::CardMatchesPreset { .. } => Self::CardMatches,
             Route::Studio { .. } | Route::StudioPreset { .. } => Self::CustomStudio,
             Route::CardTab { tab, .. } => Self::from_workspace_tab(*tab),
-            Route::Browse { .. } => Self::from_workspace_tab(fallback_tab),
         }
     }
 

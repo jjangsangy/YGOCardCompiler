@@ -124,6 +124,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = consumePendingOpenShortcutsModal, catch)]
     fn consume_pending_open_shortcuts_modal_js() -> Result<bool, JsValue>;
 
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = consumePendingOpenBrowseModal, catch)]
+    fn consume_pending_open_browse_modal_js() -> Result<JsValue, JsValue>;
+
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = blurActiveElement, catch)]
     fn blur_active_element_js() -> Result<bool, JsValue>;
 
@@ -396,6 +399,20 @@ pub fn consume_pending_open_shortcuts_modal() -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn consume_pending_open_shortcuts_modal() -> bool {
     false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn consume_pending_open_browse_modal() -> Option<String> {
+    let val = consume_pending_open_browse_modal_js().ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    val.as_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn consume_pending_open_browse_modal() -> Option<String> {
+    None
 }
 
 #[cfg(target_arch = "wasm32")]

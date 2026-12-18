@@ -779,10 +779,7 @@ export function focusExplorerSearchInputWithSelect(selectAll: boolean): void {
 
   queueMicrotask(() => {
     const modal = document.getElementById("search-overlay-modal");
-    if (
-      modal?.classList.contains("open") ||
-      window.location.pathname === "/browse"
-    ) {
+    if (modal?.classList.contains("open")) {
       applyFocusToExplorerInput(true, selectAll);
     }
   });
@@ -791,10 +788,7 @@ export function focusExplorerSearchInputWithSelect(selectAll: boolean): void {
     explorerFocusRafId = window.requestAnimationFrame(() => {
       explorerFocusRafId = null;
       const modal = document.getElementById("search-overlay-modal");
-      if (
-        modal?.classList.contains("open") ||
-        window.location.pathname === "/browse"
-      ) {
+      if (modal?.classList.contains("open")) {
         applyFocusToExplorerInput(true, selectAll);
       }
     });
@@ -1089,6 +1083,7 @@ export function focusInlineSectionControl(
 let modalGridFocusRafId: number | null = null;
 let shortcutsFocusRafId: number | null = null;
 let pendingOpenShortcutsModal = false;
+let pendingOpenBrowseQuery: string | null = null;
 
 export function setPendingOpenShortcutsModal(open: boolean): void {
   pendingOpenShortcutsModal = open;
@@ -1098,6 +1093,16 @@ export function consumePendingOpenShortcutsModal(): boolean {
   const wasPending = pendingOpenShortcutsModal;
   pendingOpenShortcutsModal = false;
   return wasPending;
+}
+
+export function setPendingOpenBrowseModal(query: string): void {
+  pendingOpenBrowseQuery = query;
+}
+
+export function consumePendingOpenBrowseModal(): string | null {
+  const query = pendingOpenBrowseQuery;
+  pendingOpenBrowseQuery = null;
+  return query;
 }
 
 function cancelPendingModalGridFocus(): void {
@@ -2886,7 +2891,6 @@ export function installCardHoverController(targetDoc?: Document): void {
 }
 
 function extractRouteDescriptor(urlOrPath: string): {
-  isBrowse: boolean;
   isStudio: boolean;
   cardId: string | null;
 } {
@@ -2898,24 +2902,20 @@ function extractRouteDescriptor(urlOrPath: string): {
   } catch {
     // Keep raw path
   }
-  if (pathname === "/browse") {
-    return { isBrowse: true, isStudio: false, cardId: null };
-  }
   if (pathname === "/") {
-    return { isBrowse: false, isStudio: false, cardId: "92714517" };
+    return { isStudio: false, cardId: "92714517" };
   }
   if (pathname.startsWith("/studio")) {
-    return { isBrowse: false, isStudio: true, cardId: null };
+    return { isStudio: true, cardId: null };
   }
   if (pathname.startsWith("/card/")) {
     const parts = pathname.split("/");
     return {
-      isBrowse: false,
       isStudio: parts[3] === "studio",
       cardId: parts[2] || null,
     };
   }
-  return { isBrowse: false, isStudio: false, cardId: null };
+  return { isStudio: false, cardId: null };
 }
 
 function installScrollPreservationController(): void {
@@ -3054,9 +3054,8 @@ function installScrollPreservationController(): void {
       const isSameCardOrOverlay =
         !isDifferentCard &&
         (performance.now() < preserveScrollUntil ||
-          nextDesc.isBrowse ||
           nextDesc.isStudio ||
-          ((prevDesc.isBrowse || prevDesc.isStudio) &&
+          (prevDesc.isStudio &&
             effectiveNextCardId === lastKnownCardId) ||
           (effectivePrevCardId !== null &&
             effectivePrevCardId === effectiveNextCardId));
@@ -4210,6 +4209,8 @@ declare global {
       restoreShortcutsTriggerFocus: typeof restoreShortcutsTriggerFocus;
       setPendingOpenShortcutsModal: typeof setPendingOpenShortcutsModal;
       consumePendingOpenShortcutsModal: typeof consumePendingOpenShortcutsModal;
+      setPendingOpenBrowseModal: typeof setPendingOpenBrowseModal;
+      consumePendingOpenBrowseModal: typeof consumePendingOpenBrowseModal;
       blurActiveElement: typeof blurActiveElement;
       clickElementById: typeof clickElementById;
       clickBoardScrubberEndpoint: typeof clickBoardScrubberEndpoint;
@@ -4272,6 +4273,8 @@ export function registerYgoStorageBridge(): void {
     restoreShortcutsTriggerFocus,
     setPendingOpenShortcutsModal,
     consumePendingOpenShortcutsModal,
+    setPendingOpenBrowseModal,
+    consumePendingOpenBrowseModal,
     blurActiveElement,
     clickElementById,
     clickBoardScrubberEndpoint,

@@ -16,7 +16,7 @@
 [![License: AGPL-3.0-only](https://badgen.net/static/License/AGPL-3.0-only/2563eb)](./LICENSE)
 [![Rust 1.100.1](https://badgen.net/static/Rust/1.100.1/f74c00)](./rust-toolchain.toml)
 [![WASM: Dioxus 0.7](https://badgen.net/static/WASM/Dioxus%200.7/654ff0)](./crates/ygo-psct-wasm)
-[![Cards: 14,139 · 730 archetypes](https://badgen.net/static/Cards/14,139%20%C2%B7%20730%20archetypes/10b981)](https://ygocardcompiler.site/browse)
+[![Cards: 14,139 · 730 archetypes](https://badgen.net/static/Cards/14,139%20%C2%B7%20730%20archetypes/10b981)](https://ygocardcompiler.site/)
 
 </div>
 

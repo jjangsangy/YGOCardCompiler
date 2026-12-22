@@ -118,6 +118,21 @@ jobs:
           test -s web/dist/data/cards-index.bin.zst
           test -s web/dist/data/popularity.bin
           find web/dist/assets -maxdepth 1 -name 'ygo_psct_wasm_bg*.zst' -size +0c | grep -q .
+          test -s web/dist/sw.js
+          grep -q 'const RELEASE_ID = "' web/dist/sw.js
+          grep -q 'const ASSET_CATALOG = \[' web/dist/sw.js
+          grep -q 'name="ygo-pwa-release"' web/dist/index.html
+          test -s web/dist/release.json
+          test ! -e web/dist/data/manifest.json
+          test ! -e web/dist/.DS_Store
+          if find web/dist/assets -maxdepth 1 -name '*.wasm' ! -name '*.wasm.zst' | grep -q .; then
+            echo 'Unexpected raw .wasm emitted in dist/assets' >&2
+            exit 1
+          fi
+
+      - name: Validate PWA dist catalog, precache budget & manifest parity
+        working-directory: web
+        run: bun run pwa:check
 
       - name: Run frontend test gate
         run: bun test web/tests/

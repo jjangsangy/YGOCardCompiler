@@ -1,15 +1,11 @@
 import {
-  ARTWORK_CACHE_STORAGE_NAME,
   ArtworkPriority,
   type ArtworkPriorityLevel,
-  type AssetManifest,
   HERO_GATE_MAX_WAIT_MS,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
-  type ManifestArtPointer,
   MIN_REQUEST_SPACING_MS,
   type RateLimiterTelemetry,
-  resolveCardArtSliceUrl,
   resolveElementArtworkPriority,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
@@ -21,58 +17,63 @@ import {
   type IndexLoadTelemetry,
   type LoadIndexOptions,
   maybeDecompressGzip,
-  POPULARITY_TTL_MS,
   type PopularityLoadTelemetry,
   loadIndexBinWithCache as rawLoadIndexBinWithCache,
   loadLocalPopularityWithCache as rawLoadLocalPopularityWithCache,
   type StreamProgress,
 } from "./index-idb-cache";
 import {
+  activateWaitingServiceWorker,
   ensureArtServiceWorkerReady,
+  getServiceWorkerUpdateState,
   getSwArtTelemetry,
+  getSwCachedData,
+  getSwReleaseInfo,
+  scheduleBootcampAssetWarmup,
+  shouldPreloadPopularityFromCache,
   type SwArtTelemetry,
+  type SwReleaseInfo,
+  type SwUpdateState,
+  subscribeServiceWorkerUpdateState,
 } from "./sw-client";
-
-export const ART_CACHE_NAME = ARTWORK_CACHE_STORAGE_NAME;
+import {
+  computeQuotaSnapshot,
+  notifyClientStoragePressure,
+  readStorageEstimate,
+  reportClientStoragePressureSnapshot,
+  shouldAllowSpeculativeWarm,
+  SPECULATIVE_WARM_HEADROOM_BYTES,
+} from "./sw/storage-governance";
 
 export {
+  activateWaitingServiceWorker,
   ArtworkPriority,
   type ArtworkPriorityLevel,
-  type AssetManifest,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
   ensureArtServiceWorkerReady,
   type FetchPriority,
+  getServiceWorkerUpdateState,
   getSwArtTelemetry,
+  getSwReleaseInfo,
+  subscribeServiceWorkerUpdateState,
+  type SwArtTelemetry,
+  type SwReleaseInfo,
+  type SwUpdateState,
   HERO_GATE_MAX_WAIT_MS,
   type IndexLoadTelemetry,
   type LoadIndexOptions,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
-  type ManifestArtPointer,
   MIN_REQUEST_SPACING_MS,
   maybeDecompressGzip,
-  POPULARITY_TTL_MS,
   type PopularityLoadTelemetry,
   type RateLimiterTelemetry,
-  resolveCardArtSliceUrl,
   resolveElementArtworkPriority,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
   type StreamProgress,
-  type SwArtTelemetry,
   YgoProDeckRateLimiter,
 };
-
-export interface ArtRangeTelemetry {
-  objectUrl: string | null;
-  source: "ygoprodeck-rate-limited" | "cache-hit" | "placeholder";
-  httpStatus: number;
-  chunkId: number;
-  startByte: number;
-  endByte: number;
-  byteLength: number;
-  validWebp: boolean;
-}
 
 const globalRateLimiter = new YgoProDeckRateLimiter();
 let inflightOrCachedIndexPromise: Promise<IndexLoadTelemetry> | null = null;
@@ -153,6 +154,31 @@ export function loadPopularityDataWithCache(
   priority?: FetchPriority,
 ): Promise<PopularityLoadTelemetry> {
   return loadLocalPopularityWithCache(priority);
+}
+
+/**
+ * Loads `popularity.bin` only when Cache Storage already has it (as reported by
+ * the Service Worker), resolving `null` without any network fetch otherwise.
+ * The WASM shell uses this at mount so cached/preloaded popularity applies
+ * immediately while uncached popularity stays deferred until browse/sort needs it.
+ */
+export function loadCachedLocalPopularityWithCache(
+  priority?: FetchPriority,
+  deps?: {
+    getCachedData?: typeof getSwCachedData;
+    loadPopularity?: typeof loadLocalPopularityWithCache;
+  },
+): Promise<PopularityLoadTelemetry | null> {
+  const getCachedData = deps?.getCachedData ?? getSwCachedData;
+  const loadPopularity = deps?.loadPopularity ?? loadLocalPopularityWithCache;
+  return getCachedData()
+    .then((status) => {
+      if (!shouldPreloadPopularityFromCache(status)) {
+        return null;
+      }
+      return loadPopularity(priority ?? "low");
+    })
+    .catch(() => null);
 }
 
 let observerInstalled = false;
@@ -3826,44 +3852,6 @@ export function getRateLimiterTelemetry(): RateLimiterTelemetry {
   return globalRateLimiter.getTelemetry();
 }
 
-/**
- * Resolves a card's remote cropped artwork URL from `images.ygoprodeck.com`
- * governed by the 15 cards/second rate limiter.
- */
-export async function loadCardArtwork(
-  cardId: number,
-  _chunkId = 0,
-  _offset = 0,
-  _length = 0,
-): Promise<ArtRangeTelemetry> {
-  const url = resolveYgoProDeckCroppedUrl(cardId);
-  if (!url) {
-    return {
-      objectUrl: null,
-      source: "placeholder",
-      httpStatus: 0,
-      chunkId: 0,
-      startByte: 0,
-      endByte: 0,
-      byteLength: 0,
-      validWebp: false,
-    };
-  }
-
-  const isCached = globalRateLimiter.isCached(url);
-  return {
-    objectUrl: url,
-    source: isCached ? "cache-hit" : "ygoprodeck-rate-limited",
-    httpStatus: 200,
-    chunkId: 0,
-    startByte: 0,
-    endByte: 0,
-    byteLength: 0,
-    validWebp: true,
-  };
-}
-
-export const loadCardArtRange = loadCardArtwork;
 
 export function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -3941,6 +3929,7 @@ export interface Series10PreloadTelemetry {
   inProgress: boolean;
   completed: boolean;
   skippedForSaveData: boolean;
+  skippedForStoragePressure: boolean;
   batchSize: number;
 }
 
@@ -3961,6 +3950,7 @@ export function shouldSkipBackgroundAssetPreload(
 let series10PreloadInProgress = false;
 let series10PreloadCompleted = false;
 let series10PreloadSkipped = false;
+let series10PreloadSkippedForStoragePressure = false;
 let series10PreloadCursor = 0;
 const preloadedSeries10Urls = new Set<string>();
 const retainedSeries10Images: HTMLImageElement[] = [];
@@ -3972,6 +3962,7 @@ export function getSeries10PreloadTelemetry(): Series10PreloadTelemetry {
     inProgress: series10PreloadInProgress,
     completed: series10PreloadCompleted,
     skippedForSaveData: series10PreloadSkipped,
+    skippedForStoragePressure: series10PreloadSkippedForStoragePressure,
     batchSize: S10_PRELOAD_BATCH_SIZE,
   };
 }
@@ -4049,7 +4040,7 @@ export function preloadSeries10Assets(): void {
   const nav = navigator as Navigator & {
     connection?: NetworkConnectionHint;
   };
-  if (shouldSkipBackgroundAssetPreload(nav.connection)) {
+  if (nav.onLine === false || shouldSkipBackgroundAssetPreload(nav.connection)) {
     series10PreloadSkipped = true;
     return;
   }
@@ -4058,6 +4049,26 @@ export function preloadSeries10Assets(): void {
 
   void (async () => {
     try {
+      const estimate = await readStorageEstimate();
+      const snapshot = computeQuotaSnapshot(estimate, {
+        requiredBytes: SPECULATIVE_WARM_HEADROOM_BYTES,
+      });
+      if (
+        !shouldAllowSpeculativeWarm({
+          online: nav.onLine !== false,
+          connection: nav.connection,
+          estimate,
+          estimatedBytes: SPECULATIVE_WARM_HEADROOM_BYTES,
+        })
+      ) {
+        series10PreloadSkipped = true;
+        if (estimate && snapshot.pressure) {
+          series10PreloadSkippedForStoragePressure = true;
+          notifyClientStoragePressure();
+        }
+        return;
+      }
+      reportClientStoragePressureSnapshot(snapshot);
       // Wait one idle turn after route transition so Dioxus finishes mounting
       // the active card and registering its Hero artwork in `globalRateLimiter`.
       await waitForIdleSlice(350);
@@ -4158,6 +4169,7 @@ export function syncHomeLandingVisibility(isHome: boolean): void {
 
   if (!isHome) {
     preloadSeries10Assets();
+    void scheduleBootcampAssetWarmup();
   }
 
   if (isHome && lastSyncedHomeRoute === false) {
@@ -4172,13 +4184,15 @@ declare global {
       loadIndexBinWithCache: typeof loadIndexBinWithCache;
       loadLocalPopularityWithCache: typeof loadLocalPopularityWithCache;
       loadPopularityDataWithCache: typeof loadPopularityDataWithCache;
-      loadCardArtRange: typeof loadCardArtRange;
-      loadCardArtwork: typeof loadCardArtwork;
-      resolveCardArtSliceUrl: typeof resolveCardArtSliceUrl;
+      loadCachedPopularityWithCache: typeof loadCachedLocalPopularityWithCache;
       resolveYgoProDeckCroppedUrl: typeof resolveYgoProDeckCroppedUrl;
       resolveYgoProDeckFullUrl: typeof resolveYgoProDeckFullUrl;
       ensureArtServiceWorkerReady: typeof ensureArtServiceWorkerReady;
       getSwArtTelemetry: typeof getSwArtTelemetry;
+      getSwReleaseInfo: typeof getSwReleaseInfo;
+      getServiceWorkerUpdateState: typeof getServiceWorkerUpdateState;
+      subscribeServiceWorkerUpdateState: typeof subscribeServiceWorkerUpdateState;
+      activateWaitingServiceWorker: typeof activateWaitingServiceWorker;
       getRateLimiterTelemetry: typeof getRateLimiterTelemetry;
       getSeries10PreloadTelemetry: typeof getSeries10PreloadTelemetry;
       getCachedArtworkUrl: typeof getCachedArtworkUrl;
@@ -4236,13 +4250,15 @@ export function registerYgoStorageBridge(): void {
     loadIndexBinWithCache,
     loadLocalPopularityWithCache,
     loadPopularityDataWithCache,
-    loadCardArtRange,
-    loadCardArtwork,
-    resolveCardArtSliceUrl,
+    loadCachedPopularityWithCache: loadCachedLocalPopularityWithCache,
     resolveYgoProDeckCroppedUrl,
     resolveYgoProDeckFullUrl,
     ensureArtServiceWorkerReady,
     getSwArtTelemetry,
+    getSwReleaseInfo,
+    getServiceWorkerUpdateState,
+    subscribeServiceWorkerUpdateState,
+    activateWaitingServiceWorker,
     getRateLimiterTelemetry,
     getSeries10PreloadTelemetry,
     getCachedArtworkUrl,

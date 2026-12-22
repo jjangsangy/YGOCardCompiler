@@ -16,6 +16,7 @@
     "dev": "bunx vite --port 8080",
     "lint": "bunx tsc --noEmit && biome lint --error-on-warnings ..",
     "licenses:wasm": "bun scripts/generate-wasm-licenses.ts",
+    "pwa:check": "bun scripts/pwa-dist-check.ts",
     "screenshots:home": "bun scripts/generate-home-screenshots.ts",
     "build": "bunx tsc --noEmit && bunx vite build",
     "preview": "bunx vite preview --port 8080"

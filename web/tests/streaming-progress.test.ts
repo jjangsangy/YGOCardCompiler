@@ -177,6 +177,52 @@ describe("readResponseBytesWithProgress", () => {
     assert.equal(events[2].ratio, 1);
   });
 
+  it("streams cached SW zstd responses with cache-hit source labels, exact totals, and monotonic progress", async () => {
+    const raw = new Uint8Array(120_000);
+    for (let i = 0; i < raw.length; i += 1) {
+      raw[i] = (i * 17) & 0xff;
+    }
+    const zstBuf = zlib.zstdCompressSync(raw, {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: 19,
+        [zlib.constants.ZSTD_c_windowLog]: 23,
+      },
+    });
+    const cachedResponse = new Response(new Uint8Array(zstBuf), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/zstd",
+        "Content-Length": String(zstBuf.byteLength),
+        "X-Raw-Content-Length": String(raw.byteLength),
+        "X-Ygo-Data-Source": "cache",
+      },
+    });
+
+    const events: StreamProgress[] = [];
+    const buf = await readResponseBytesWithProgress(
+      cachedResponse,
+      FALLBACK_INDEX_RAW_BYTES,
+      (progress) => events.push(progress),
+      "cache-hit",
+    );
+    const out = new Uint8Array(buf);
+    assert.equal(out.byteLength, raw.byteLength);
+    assert.equal(Buffer.compare(Buffer.from(out), Buffer.from(raw)), 0);
+    assert.ok(events.length >= 2);
+    assert.equal(
+      events.every((event) => event.source === "cache-hit"),
+      true,
+    );
+    assert.equal(events[0].totalBytes, raw.byteLength);
+    assert.equal(events[0].isEstimated, false);
+    assert.equal(events.at(-1)?.ratio, 1);
+    assert.equal(events.at(-1)?.loadedBytes, raw.byteLength);
+    for (let i = 1; i < events.length; i += 1) {
+      assert.ok(events[i].loadedBytes >= events[i - 1].loadedBytes);
+      assert.ok(events[i].ratio >= events[i - 1].ratio);
+    }
+  });
+
   it("caps progress cleanly when heuristic underestimates uncompressed stream size", async () => {
     const chunkA = new Uint8Array(100);
     const chunkB = new Uint8Array(100);

@@ -10,7 +10,8 @@ use crate::bridge::{
     register_global_shortcut_callback, register_grid_resize_callback, register_hover_callbacks,
     register_spa_navigate_callback, restore_expanded_section_dialog_focus,
     restore_shortcuts_trigger_focus, save_browse_session_state, schedule_idle_callback, sleep_ms,
-    start_local_popularity_fetch, sync_home_landing_visibility,
+    start_cached_local_popularity_fetch, start_local_popularity_fetch,
+    sync_home_landing_visibility,
 };
 use crate::components::bootcamp::{BootcampOverviewView, BootcampView};
 use crate::components::card_dossier::CardDossierView;
@@ -624,10 +625,110 @@ pub(crate) struct AppContext {
     timing_guide_open: Signal<bool>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    board_selection_version: Signal<u32>,
     drawer_cols: Signal<usize>,
     explorer_tiling: Signal<GridTiling>,
     browse_overlay_open: Signal<bool>,
     popularity_epoch: Signal<usize>,
+    popularity_load_requested: Signal<bool>,
+}
+
+impl AppContext {
+    /// Test-only context provider for mounting isolated components (for example Bootcamp
+    /// `InlineBoardDemo` harnesses) that read `AppContext` without the full AppShell.
+    #[cfg(test)]
+    pub(crate) fn use_test_context_provider() -> Self {
+        let card_index = use_signal(|| Rc::new(CardIndex::cached_corpus_index().clone()));
+        let last_corpus_card_id = use_signal(|| None::<u32>);
+        let last_corpus_tab = use_signal(WorkspaceTab::default);
+        let editor_card = use_signal(|| synthetic_sandbox_card(&SANDBOX_PRESETS[0]));
+        let last_synced_target = use_signal(|| None::<(ActiveMode, u32, Option<SandboxPresetKey>)>);
+        let last_synced_req_preset = use_signal(|| None::<RequirementPresetKey>);
+        let last_synced_tab = use_signal(WorkspaceTab::default);
+        let active_step_idx = use_signal(|| Some(0usize));
+        let active_step_range = use_signal(|| (0usize, 1usize));
+        let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+        let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+        let active_effect_span = use_signal(|| None::<Span>);
+        let active_conjunction = use_signal(|| None::<ConjunctionKind>);
+        let timing_guide_open = use_signal(|| false);
+        let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+        let is_playing = use_signal(|| false);
+        let board_selection_version = use_signal(|| 0u32);
+        let drawer_cols = use_signal(|| 0usize);
+        let explorer_tiling = use_signal(|| GridTiling::new(4, 2));
+        let browse_overlay_open = use_signal(|| false);
+        let popularity_epoch = use_signal(|| 0usize);
+        let popularity_load_requested = use_signal(|| false);
+        use_context_provider(|| AppContext {
+            card_index,
+            last_corpus_card_id,
+            last_corpus_tab,
+            editor_card,
+            last_synced_target,
+            last_synced_req_preset,
+            last_synced_tab,
+            active_step_idx,
+            active_step_range,
+            branch_step_filter,
+            active_passive_bullet,
+            active_effect_span,
+            active_conjunction,
+            timing_guide_open,
+            active_query,
+            is_playing,
+            board_selection_version,
+            drawer_cols,
+            explorer_tiling,
+            browse_overlay_open,
+            popularity_epoch,
+            popularity_load_requested,
+        })
+    }
+
+    /// Marks that a browse/sort surface needs popularity ranks, allowing the
+    /// shell to lazily fetch uncached `popularity.bin` without eager boot fetches.
+    #[inline]
+    pub(crate) fn request_popularity_load(&self) {
+        let mut requested = self.popularity_load_requested;
+        let already_requested = *requested.peek();
+        if !already_requested {
+            requested.set(true);
+        }
+    }
+}
+
+/// Returns whether the active UI surface actually consumes popularity ranks.
+///
+/// Uncached `popularity.bin` must not be downloaded during boot on non-browse
+/// routes such as `/studio` or `/card/:id`; it is fetched only when the Card
+/// Browser browse/sort overlay is open or an explicit related-card/archetype
+/// sort interaction requests it.
+#[inline]
+pub(crate) const fn should_fetch_popularity_ranks(
+    popularity_applied: bool,
+    browse_overlay_open: bool,
+    sort_requested: bool,
+) -> bool {
+    !popularity_applied && (browse_overlay_open || sort_requested)
+}
+
+fn apply_popularity_sidecar_to_index(
+    card_index: &mut Signal<Rc<CardIndex>>,
+    popularity_epoch: &mut Signal<usize>,
+    sidecar: Vec<u8>,
+) -> bool {
+    if sidecar.is_empty() {
+        return false;
+    }
+    let mut idx_rc = card_index.write();
+    let idx_mut = Rc::make_mut(&mut *idx_rc);
+    if idx_mut.apply_popularity_sidecar_bytes(&sidecar).is_ok() {
+        *popularity_epoch.write() += 1;
+        true
+    } else {
+        false
+    }
 }
 
 /// Root Dioxus application mounting the declarative `Router::<Route>`.
@@ -699,11 +800,15 @@ pub fn AppShell() -> Element {
         card_index_init.set(Some(idx));
         pop_applied
     });
-    let mut card_index = use_signal(|| {
+    let card_index = use_signal(|| {
         card_index_init
             .take()
             .expect("AppShell card_index must initialize on first render")
     });
+    let popularity_loaded =
+        use_hook(move || Rc::new(std::cell::Cell::new(initial_popularity_applied)));
+    let cached_popularity_probe_started = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+    let full_popularity_load_started = use_hook(|| Rc::new(std::cell::Cell::new(false)));
     let current_route = use_route::<Route>();
     let nav = use_navigator();
 
@@ -754,12 +859,34 @@ pub fn AppShell() -> Element {
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let timing_guide_open = use_signal(|| false);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-    let is_playing = use_signal(|| false);
+    // Board step progression starts PAUSED by default (`▶ Play Steps`). Board/playthrough
+    // visual animations still run continuously on visible boards while paused; `is_playing`
+    // gates only whether the selected step advances over time.
+    let mut is_playing = use_signal(|| false);
+    let board_selection_version = use_signal(|| 0u32);
+    // Reset to the default PAUSED state on the rising edge of the Board route/tab becoming
+    // active (Home/Matches/Archetype/Studio/Bootcamp -> Board), while leaving re-renders of
+    // the currently mounted board alone so explicit Pause/Play stays untouched across Card
+    // Browser overlay toggles, visibility changes, and route query updates. Stored behind
+    // `Rc<Cell<_>>` because `use_hook` returns a cloned state handle on every render; a plain
+    // `Cell` clone would silently reset the latch to false and re-trigger on every re-render.
+    let board_entry_latch = use_hook(BoardRouteEntryLatch::new);
+    let on_board_route = matches!(
+        &current_route,
+        Route::CardTab {
+            tab: WorkspaceTab::Board,
+            ..
+        }
+    );
+    if board_entry_latch.observe(on_board_route) {
+        is_playing.set(false);
+    }
     let hovered_card = use_signal(|| None::<HoveredCardState>);
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
     let mut explorer_reset_epoch = use_signal(|| 0usize);
-    let mut popularity_epoch = use_signal(|| 0usize);
+    let popularity_epoch = use_signal(|| 0usize);
+    let popularity_load_requested = use_signal(|| false);
     let mut pending_spa_nav = use_signal(|| None::<String>);
     let mut pending_shortcut_route = use_signal(|| None::<Route>);
     let mut expanded_page_jump = use_signal(|| None::<ExpandedPageJump>);
@@ -855,10 +982,12 @@ pub fn AppShell() -> Element {
         timing_guide_open,
         active_query,
         is_playing,
+        board_selection_version,
         drawer_cols: drawer_cols_sig,
         explorer_tiling: explorer_tiling_sig,
         browse_overlay_open: browse_overlay_open_sig,
         popularity_epoch,
+        popularity_load_requested,
     });
 
     // Register global hover preview show/dismiss and screen-size grid tiling callbacks once on mount
@@ -1176,20 +1305,33 @@ pub fn AppShell() -> Element {
         }
     });
 
-    // Apply `popularity.bin` asynchronously if it was still in flight at mount time,
-    // and defer fuzzy search table warm-up to browser idle time so mount stays fast.
+    // Apply cached/preloaded `popularity.bin` immediately at mount (read-only SW cache
+    // probe, zero network when uncached) and defer fuzzy search warm-up to browser idle.
+    let popularity_loaded_for_cached_probe = Rc::clone(&popularity_loaded);
+    let cached_probe_started_for_effect = Rc::clone(&cached_popularity_probe_started);
+    let card_index_for_cached_probe = card_index;
+    let popularity_epoch_for_cached_probe = popularity_epoch;
     use_effect(move || {
-        if !initial_popularity_applied {
+        if !initial_popularity_applied
+            && !popularity_loaded_for_cached_probe.get()
+            && !cached_probe_started_for_effect.get()
+        {
+            cached_probe_started_for_effect.set(true);
+            let popularity_loaded = Rc::clone(&popularity_loaded_for_cached_probe);
+            let mut card_index = card_index_for_cached_probe;
+            let mut popularity_epoch = popularity_epoch_for_cached_probe;
             spawn(async move {
-                let local_pop_promise = start_local_popularity_fetch();
+                let local_pop_promise = start_cached_local_popularity_fetch();
                 if let Some(pop) = await_popularity_fetch(local_pop_promise).await {
-                    if let Some(ref sidecar) = pop.sidecar_bytes {
-                        if !sidecar.is_empty() {
-                            let mut idx_rc = card_index.write();
-                            let idx_mut = Rc::make_mut(&mut *idx_rc);
-                            if idx_mut.apply_popularity_sidecar_bytes(sidecar).is_ok() {
-                                *popularity_epoch.write() += 1;
-                            }
+                    if let Some(sidecar) = pop.sidecar_bytes {
+                        if !popularity_loaded.get()
+                            && apply_popularity_sidecar_to_index(
+                                &mut card_index,
+                                &mut popularity_epoch,
+                                sidecar,
+                            )
+                        {
+                            popularity_loaded.set(true);
                         }
                     }
                 }
@@ -1197,10 +1339,50 @@ pub fn AppShell() -> Element {
         }
 
         let warm_cb = wasm_bindgen::closure::Closure::once(move || {
-            card_index.peek().warm_fuzzy_entries();
+            card_index_for_cached_probe.peek().warm_fuzzy_entries();
         });
         schedule_idle_callback(warm_cb.as_ref().unchecked_ref(), 2500);
         warm_cb.forget();
+    });
+
+    // Lazy network fetch: only pull uncached `popularity.bin` once the Card Browser
+    // browse/sort overlay opens or a related-card/archetype sort interaction needs ranks.
+    let popularity_loaded_for_full_load = Rc::clone(&popularity_loaded);
+    let full_load_started_for_effect = Rc::clone(&full_popularity_load_started);
+    let card_index_for_full_load = card_index;
+    let popularity_epoch_for_full_load = popularity_epoch;
+    use_effect(move || {
+        let browse_overlay_open = browse_overlay_open_sig();
+        let sort_requested = popularity_load_requested();
+        if full_load_started_for_effect.get()
+            || !should_fetch_popularity_ranks(
+                popularity_loaded_for_full_load.get(),
+                browse_overlay_open,
+                sort_requested,
+            )
+        {
+            return;
+        }
+        full_load_started_for_effect.set(true);
+        let popularity_loaded = Rc::clone(&popularity_loaded_for_full_load);
+        let mut card_index = card_index_for_full_load;
+        let mut popularity_epoch = popularity_epoch_for_full_load;
+        spawn(async move {
+            let local_pop_promise = start_local_popularity_fetch();
+            if let Some(pop) = await_popularity_fetch(local_pop_promise).await {
+                if let Some(sidecar) = pop.sidecar_bytes {
+                    if !popularity_loaded.get()
+                        && apply_popularity_sidecar_to_index(
+                            &mut card_index,
+                            &mut popularity_epoch,
+                            sidecar,
+                        )
+                    {
+                        popularity_loaded.set(true);
+                    }
+                }
+            }
+        });
     });
 
     let idx_rc = (ctx.card_index)();
@@ -1485,6 +1667,8 @@ pub fn AppShell() -> Element {
                     Link {
                         to: Route::Home { q: String::new() },
                         class: "brand-home-link",
+                        "aria-label": "YGO Card Compiler home",
+                        title: "YGO Card Compiler",
                         img {
                             class: "brand-logo",
                             src: "/logo.svg",
@@ -1492,7 +1676,7 @@ pub fn AppShell() -> Element {
                             width: "32",
                             height: "32",
                         }
-                        h1 { "YGO Card Compiler" }
+                        h1 { class: "brand-title", "YGO Card Compiler" }
                     }
                     span { class: "db-count-pill",
                         "{idx_rc.cards().len()} Cards"
@@ -1598,6 +1782,11 @@ pub fn AppShell() -> Element {
                             "/"
                         }
                     }
+                }
+
+                div {
+                    class: "topbar-pwa-slot",
+                    "data-pwa-topbar-slot": "app",
                 }
 
                 div { class: "topbar-actions",
@@ -2656,18 +2845,12 @@ fn WorkspaceRouteContent(
 
         ctx.last_synced_target.set(Some(target_key));
         if !same_card_mode_transition {
-            ctx.is_playing.set(false);
             pending_step_sync_start = Some(0);
         }
 
         if let Some(preset_key) = sandbox_preset {
             if let Some(preset_def) = SANDBOX_PRESETS.iter().find(|p| p.key == preset_key) {
-                apply_sandbox_preset(
-                    preset_def,
-                    &mut ctx.editor_card,
-                    &mut ctx.active_query,
-                    &mut ctx.is_playing,
-                );
+                apply_sandbox_preset(preset_def, &mut ctx.editor_card, &mut ctx.active_query);
             }
         } else if card_id != 99999999 {
             if let Some(found) = idx_rc.get_card(card_id).cloned() {
@@ -2759,13 +2942,20 @@ fn WorkspaceRouteContent(
         &board_meta,
     );
     let playback_ctx_for_effect = Rc::clone(&latest_playback_ctx);
-    let mut is_playing_sig = ctx.is_playing;
+    let is_playing_sig = ctx.is_playing;
     let active_step_idx_sig = ctx.active_step_idx;
     let active_step_range_sig = ctx.active_step_range;
     let active_effect_span_sig = ctx.active_effect_span;
     let active_passive_bullet_sig = ctx.active_passive_bullet;
     let branch_filter_sig = ctx.branch_step_filter;
+    let board_selection_version_sig = ctx.board_selection_version;
+    let editor_card_for_playback = ctx.editor_card;
     use_effect(move || {
+        // Subscribe to card identity and user-selection transitions so switching cards or
+        // selecting another effect/step/filter while playing re-resolves stops for the new scope
+        // instead of continuing a stale loop or pausing playback.
+        let _playback_card_id = (editor_card_for_playback)().id;
+        let _selection_version = board_selection_version_sig();
         let playing = is_playing_sig();
         let (play_epoch, play_card_id, steps, meta) =
             playback_ctx_for_effect.borrow_mut().transition_run();
@@ -2785,27 +2975,29 @@ fn WorkspaceRouteContent(
             );
             if !autoplay_stops.is_empty() {
                 spawn(async move {
-                    for stop in autoplay_stops {
+                    let stop_count = autoplay_stops.len();
+                    let mut stop_index = 0usize;
+                    while let Some(next_index) =
+                        crate::components::duel_board::next_looping_stop_index(
+                            stop_index, stop_count,
+                        )
+                    {
                         if !is_playing_sig()
                             || !playback_ctx_task.borrow().is_epoch_current(play_epoch)
                         {
                             break;
                         }
                         crate::components::duel_board::apply_playthrough_stop_to_signals(
-                            stop,
+                            autoplay_stops[stop_index],
                             play_card_id,
                             active_passive_bullet_sig,
                             active_step_idx_sig,
                             active_step_range_sig,
                         );
                         sleep_ms(1200).await;
-                    }
-                    if playback_ctx_task.borrow().is_epoch_current(play_epoch) {
-                        is_playing_sig.set(false);
+                        stop_index = next_index;
                     }
                 });
-            } else {
-                is_playing_sig.set(false);
             }
         }
     });
@@ -2882,7 +3074,7 @@ fn WorkspaceRouteContent(
                             active_conjunction: ctx.active_conjunction,
                             timing_guide_open: Some(ctx.timing_guide_open),
                             active_query: ctx.active_query,
-                            is_playing: ctx.is_playing,
+                            selection_version: Some(ctx.board_selection_version),
                             active_effect_span: Some(ctx.active_effect_span),
                             board_meta: Some(Rc::clone(&board_meta)),
                             branch_step_filter: Some(ctx.branch_step_filter),
@@ -2904,7 +3096,7 @@ fn WorkspaceRouteContent(
                     active_step_range: ctx.active_step_range,
                     active_effect_span: ctx.active_effect_span,
                     active_query: ctx.active_query,
-                    is_playing: ctx.is_playing,
+                    selection_version: Some(ctx.board_selection_version),
                     search_query: q.clone(),
                     document: Some(Rc::clone(&compiled_doc)),
                     board_meta: Some(Rc::clone(&board_meta)),
@@ -2968,7 +3160,7 @@ fn WorkspaceRouteContent(
                         active_conjunction: ctx.active_conjunction,
                         timing_guide_open: Some(ctx.timing_guide_open),
                         active_query: ctx.active_query,
-                        is_playing: ctx.is_playing,
+                        selection_version: Some(ctx.board_selection_version),
                         active_effect_span: Some(ctx.active_effect_span),
                         board_meta: Some(Rc::clone(&board_meta)),
                         branch_step_filter: Some(ctx.branch_step_filter),
@@ -3102,6 +3294,7 @@ fn WorkspaceRouteContent(
                             active_step_range: ctx.active_step_range,
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
+                            selection_version: Some(ctx.board_selection_version),
                             is_visible: is_duel_board_visible(show_board_pane, (ctx.browse_overlay_open)()),
                             card_index: Some(ctx.card_index),
                             card_id: current_card.id,
@@ -3411,9 +3604,6 @@ fn WorkspaceRouteContent(
                                     },
                                     class: "primary-btn",
                                     id: "compile-custom-btn",
-                                    onclick: move |_| {
-                                        ctx.is_playing.set(false);
-                                    },
                                     "View Related Cards →"
                                 }
                             }
@@ -3663,7 +3853,6 @@ fn reset_selection_signals_for_card_change(
     board_meta: Option<&crate::components::duel_board::CachedBoardMeta>,
     preferred_start: usize,
     close_timing_guide: bool,
-    is_playing: &mut Signal<bool>,
     active_effect_span: &mut Signal<Option<Span>>,
     active_conjunction: &mut Signal<Option<ConjunctionKind>>,
     timing_guide_open: &mut Signal<bool>,
@@ -3672,7 +3861,6 @@ fn reset_selection_signals_for_card_change(
     active_step_idx: &mut Signal<Option<usize>>,
     active_step_range: &mut Signal<(usize, usize)>,
 ) {
-    is_playing.set(false);
     active_conjunction.set(None);
     if close_timing_guide {
         timing_guide_open.set(false);
@@ -3702,6 +3890,41 @@ fn reset_selection_signals_for_card_change(
             active_step_idx,
             active_step_range,
         );
+    }
+}
+
+/// Returns `true` on the rising edge of the Board route/tab becoming active so selecting Board
+/// from Home, Matches, Archetype, Studio, or Bootcamp resets to the default PAUSED playthrough
+/// state, while subsequent renders of the already-mounted Board leave explicit Pause/Play
+/// untouched.
+#[inline]
+const fn is_board_route_entry(was_on_board_route: bool, on_board_route: bool) -> bool {
+    on_board_route && !was_on_board_route
+}
+
+/// Shared cell backing the Board route/tab entry rising-edge latch. Stored behind `Rc` because
+/// Dioxus `use_hook` clones its stored state on every render; mutating a cloned plain `Cell`
+/// would not persist, causing every shell re-render (such as opening or closing the Card
+/// Browser overlay) to look like a fresh Board entry and override explicit paused/playing state.
+#[derive(Clone)]
+pub(crate) struct BoardRouteEntryLatch {
+    was_on_board_route: Rc<std::cell::Cell<bool>>,
+}
+
+impl BoardRouteEntryLatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            was_on_board_route: Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    /// Records the current Board route/tab activation state and reports whether this render is a
+    /// genuine rising edge into Board (and therefore should reset to default paused).
+    pub(crate) fn observe(&self, on_board_route: bool) -> bool {
+        is_board_route_entry(
+            self.was_on_board_route.replace(on_board_route),
+            on_board_route,
+        )
     }
 }
 
@@ -3743,7 +3966,6 @@ fn reset_card_selection_signals(
         board_meta,
         preferred_start,
         close_timing_guide,
-        &mut ctx.is_playing,
         &mut ctx.active_effect_span,
         &mut ctx.active_conjunction,
         &mut ctx.timing_guide_open,
@@ -3796,9 +4018,7 @@ fn apply_sandbox_preset(
     preset: &SandboxPreset,
     editor_card: &mut Signal<CardData>,
     active_query: &mut Signal<Option<ActiveRequirementQuery>>,
-    is_playing: &mut Signal<bool>,
 ) {
-    is_playing.set(false);
     let synthetic = synthetic_sandbox_card(preset);
     active_query.set(None);
     editor_card.set(synthetic);
@@ -4746,6 +4966,32 @@ mod tests {
     }
 
     #[test]
+    fn popularity_fetch_is_gated_on_browse_or_sort_demand_not_eager_route_boot() {
+        // Non-browse/non-sort routes (`/studio`, `/card/:id`) boot without any
+        // popularity demand surface, so uncached `popularity.bin` stays deferred.
+        assert_eq!(
+            Route::from_str("/studio").expect("studio route"),
+            Route::Studio { q: String::new() }
+        );
+        assert_eq!(
+            Route::from_str("/card/89631139").expect("card route"),
+            Route::Card {
+                card_id: 89631139,
+                q: String::new(),
+            }
+        );
+        assert!(!should_fetch_popularity_ranks(false, false, false));
+
+        // Already-applied cached/preloaded ranks never trigger another fetch.
+        assert!(!should_fetch_popularity_ranks(true, true, true));
+
+        // Browse overlay opening or an explicit related/archetype sort request
+        // is the lazy trigger that allows fetching uncached popularity ranks.
+        assert!(should_fetch_popularity_ranks(false, true, false));
+        assert!(should_fetch_popularity_ranks(false, false, true));
+    }
+
+    #[test]
     fn resolve_or_compile_card_cached_invalidates_on_popularity_epoch_under_in_place_rc_make_mut() {
         let full = CardIndex::cached_corpus_index();
         // Red-Eyes Dark Dragoon has both a multi-card Dragon Effect Monster requirement and a Red-Eyes archetype section
@@ -5181,6 +5427,335 @@ mod tests {
     }
 
     #[test]
+    fn board_route_entry_resets_to_paused_and_same_route_rerenders_preserve_state() {
+        // Simulates AppShell's rising-edge latch: `was_on_board_route` tracks the previous
+        // render's Board route/tab. Re-rendering the same mounted Board must never override an
+        // explicit Pause/Play, and entering Board always resets to the default PAUSED state.
+        let mut was_on_board = false;
+        let mut observe = |on_board: bool| -> bool {
+            let entry = is_board_route_entry(was_on_board, on_board);
+            was_on_board = on_board;
+            entry
+        };
+
+        // Fresh navigation to Board is an entry edge and resets to paused.
+        assert!(observe(true));
+        // Explicit Play/Pause while staying on Board must survive subsequent renders.
+        assert!(!observe(true));
+        assert!(!observe(true));
+
+        // Playing -> Home (leaves workspace/Board route) -> back to Board resets paused.
+        assert!(!observe(false));
+        assert!(
+            observe(true),
+            "returning to Board must reset to default paused"
+        );
+        // Re-render after entry still respects explicit pause/play changes.
+        assert!(!observe(true));
+
+        // Pause -> Matches tab (same card) -> Board tab (same card) resets paused.
+        assert!(!observe(false));
+        assert!(
+            observe(true),
+            "switching Matches -> Board for the same card must reset to default paused"
+        );
+        assert!(!observe(true));
+
+        // Pause -> Studio/Archetype/Bootcamp routes -> Board resets paused as well.
+        assert!(!observe(false));
+        assert!(observe(true));
+    }
+
+    #[test]
+    fn board_entry_latch_survives_cloned_hook_handles_across_rerenders() {
+        // `use_hook` returns a clone of its stored value on every render. The latch state must
+        // therefore live behind a shared `Rc` so same-route re-renders (Card Browser overlay
+        // open/close, route query updates, visibility toggles) never look like a fresh Board
+        // entry and never override explicit paused/playing state.
+        let hook_slot = BoardRouteEntryLatch::new();
+        let mut is_playing = true;
+
+        // First render on the Board route is the genuine rising edge and resets to paused.
+        let first_render = hook_slot.clone();
+        if first_render.observe(true) {
+            is_playing = false;
+        }
+        assert!(!is_playing);
+
+        // Explicit Play, then repeated same-route re-renders must preserve playing state.
+        is_playing = true;
+        for _ in 0..5 {
+            let rerender = hook_slot.clone();
+            if rerender.observe(true) {
+                is_playing = false;
+            }
+        }
+        assert!(
+            is_playing,
+            "same-route re-renders must not reset explicit Play back to paused"
+        );
+
+        // Leaving Board (Home/Matches/Archetype/Studio/Bootcamp) clears the latch, and returning
+        // to Board is a genuine rising edge that resets to paused.
+        let leave_board = hook_slot.clone();
+        assert!(!leave_board.observe(false));
+        let return_to_board = hook_slot.clone();
+        assert!(return_to_board.observe(true));
+        assert!(!hook_slot.clone().observe(true));
+    }
+
+    #[test]
+    fn board_pause_and_selected_step_survive_overlay_and_visibility_toggles() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board::{apply_cross_effect_step_navigation, StepNavDirection};
+        use dioxus::dioxus_core::{ScopeId, VirtualDom};
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct BoardPauseSnap {
+            is_playing: bool,
+            active_step_idx: Option<usize>,
+            active_step_range: (usize, usize),
+            active_effect_span: Option<Span>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum BoardAction {
+            Pause,
+            NextStep,
+            ToggleOverlay,
+            SetBoardVisible(bool),
+        }
+
+        type BoardRunner = Box<dyn FnMut(BoardAction)>;
+
+        #[derive(Props, Clone)]
+        struct BoardPauseHarnessProps {
+            card: CardData,
+            doc: Rc<ygo_psct_core::types::CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<crate::components::duel_board::CachedBoardMeta>,
+            initial_span: Option<Span>,
+            initial_step_idx: Option<usize>,
+            initial_step_range: (usize, usize),
+            snap: Rc<std::cell::RefCell<BoardPauseSnap>>,
+            runner: Rc<std::cell::RefCell<Option<BoardRunner>>>,
+        }
+        impl PartialEq for BoardPauseHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card.id == other.card.id
+            }
+        }
+
+        #[component]
+        fn BoardPauseHarness(props: BoardPauseHarnessProps) -> Element {
+            let mut is_playing = use_signal(|| false);
+            let active_step_idx = use_signal(|| props.initial_step_idx);
+            let active_step_range = use_signal(|| props.initial_step_range);
+            let active_effect_span = use_signal(|| props.initial_span);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let mut overlay_open = use_signal(|| false);
+            let mut board_visible = use_signal(|| true);
+            let selection_version = use_signal(|| 0u32);
+
+            // Mirrors AppShell's Board-route entry latch: same-route re-renders (including
+            // overlay open/close and visibility toggles) must preserve explicit Pause/Play.
+            let board_entry_latch = use_hook(BoardRouteEntryLatch::new);
+            if board_entry_latch.observe(true) {
+                is_playing.set(false);
+            }
+
+            *props.snap.borrow_mut() = BoardPauseSnap {
+                is_playing: is_playing(),
+                active_step_idx: active_step_idx(),
+                active_step_range: active_step_range(),
+                active_effect_span: active_effect_span(),
+            };
+
+            let steps_cb = Rc::clone(&props.steps);
+            let meta_cb = Rc::clone(&props.meta);
+            let card_id_cb = props.card.id;
+            *props.runner.borrow_mut() = Some(Box::new(move |action| match action {
+                BoardAction::Pause => {
+                    is_playing.set(false);
+                }
+                BoardAction::NextStep => {
+                    apply_cross_effect_step_navigation(
+                        &steps_cb,
+                        &meta_cb.actionable_tabs,
+                        &meta_cb.modal_groups,
+                        card_id_cb,
+                        StepNavDirection::Next,
+                        Some(active_effect_span),
+                        Some(branch_step_filter),
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                        Some(selection_version),
+                    );
+                }
+                BoardAction::ToggleOverlay => {
+                    let next = !overlay_open();
+                    overlay_open.set(next);
+                }
+                BoardAction::SetBoardVisible(visible) => {
+                    board_visible.set(visible);
+                }
+            }));
+
+            rsx! {
+                div {
+                    "data-overlay-open": if overlay_open() { "true" } else { "false" },
+                    DuelBoardView {
+                        visual_steps: Rc::clone(&props.steps),
+                        active_step_idx,
+                        active_step_range,
+                        active_query,
+                        is_playing,
+                        selection_version: Some(selection_version),
+                        is_visible: board_visible() && !overlay_open(),
+                        card_id: props.card.id,
+                        card_name: props.card.name.clone(),
+                        card_type: Some(props.card.card_type),
+                        document: Some(Rc::clone(&props.doc)),
+                        gist: Some(Rc::clone(&props.gist)),
+                        board_meta: Some(Rc::clone(&props.meta)),
+                        active_effect_span: Some(active_effect_span),
+                        branch_step_filter: Some(branch_step_filter),
+                        active_passive_bullet: Some(active_passive_bullet),
+                    }
+                }
+            }
+        }
+
+        let card_type = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+        let desc = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+        let card = CardData {
+            id: 37818794,
+            alias: 0,
+            conditional_alias: None,
+            name: "Red-Eyes Dark Dragoon".to_string(),
+            card_type,
+            atk: 3000,
+            def: 2500,
+            level: 8,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let doc = ygo_psct_core::compile_card_text(desc, Some(card_type), None);
+        let steps_vec: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let doc = Rc::new(doc);
+        let gist = Rc::new(extract_card_gist(&card, &doc, &steps_vec));
+        let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+        let cache = std::cell::RefCell::new(None::<BoardMetaCacheEntry>);
+        let meta = Rc::new(resolve_or_compute_board_meta_cached(
+            &cache,
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(card_type),
+            None,
+        ));
+        let active_tab = meta
+            .actionable_tabs
+            .iter()
+            .find(|tab| tab.step_count >= 2)
+            .expect("Dragoon must expose a multi-step effect for Next navigation");
+        let initial_span = Some(active_tab.block_span);
+        let initial_step_idx = Some(active_tab.step_start);
+        let initial_step_range = (active_tab.step_start, active_tab.step_count);
+
+        let snap = Rc::new(std::cell::RefCell::new(BoardPauseSnap::default()));
+        let runner: Rc<std::cell::RefCell<Option<BoardRunner>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let mut vdom = VirtualDom::new_with_props(
+            BoardPauseHarness,
+            BoardPauseHarnessProps {
+                card,
+                doc: Rc::clone(&doc),
+                gist: Rc::clone(&gist),
+                steps: Rc::clone(&steps),
+                meta: Rc::clone(&meta),
+                initial_span,
+                initial_step_idx,
+                initial_step_range,
+                snap: Rc::clone(&snap),
+                runner: Rc::clone(&runner),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        let dispatch = |vdom: &mut VirtualDom, dom: &mut TestDom, action: BoardAction| {
+            vdom.in_scope(ScopeId::ROOT, || {
+                (runner.borrow_mut().as_mut().unwrap())(action);
+            });
+            vdom.render_immediate(dom);
+        };
+
+        // Explicit Pause, then select a later step while paused.
+        dispatch(&mut vdom, &mut dom, BoardAction::Pause);
+        assert!(!snap.borrow().is_playing);
+        dispatch(&mut vdom, &mut dom, BoardAction::NextStep);
+        dispatch(&mut vdom, &mut dom, BoardAction::NextStep);
+        let paused_step_idx = snap.borrow().active_step_idx;
+        let paused_step_range = snap.borrow().active_step_range;
+        let paused_effect_span = snap.borrow().active_effect_span;
+        assert_ne!(
+            paused_step_idx, initial_step_idx,
+            "Next must advance the selected step while paused"
+        );
+
+        // Open the Card Browser overlay -> DuelBoardView is_visible false. Same-route re-render
+        // must preserve Pause and the selected step.
+        dispatch(&mut vdom, &mut dom, BoardAction::ToggleOverlay);
+        assert!(!snap.borrow().is_playing);
+        assert_eq!(snap.borrow().active_step_idx, paused_step_idx);
+        assert_eq!(snap.borrow().active_step_range, paused_step_range);
+        assert!(dom.find_by_attr(0, "id", Some("duel-board-svg")).is_empty());
+
+        // Close the overlay -> DuelBoardView is_visible true again. Still paused, same step.
+        dispatch(&mut vdom, &mut dom, BoardAction::ToggleOverlay);
+        assert!(!snap.borrow().is_playing);
+        assert_eq!(snap.borrow().active_step_idx, paused_step_idx);
+        assert_eq!(snap.borrow().active_step_range, paused_step_range);
+        assert_eq!(snap.borrow().active_effect_span, paused_effect_span);
+        let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert_eq!(dom.node_text(play_btn), "▶ Play Steps");
+        let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+        assert!(
+            dom.attr(svg_id, "class")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|tok| tok == "duel-board-motion-active"),
+            "paused visible board must keep animations active"
+        );
+
+        // Direct is_visible false -> true transition on the unchanged Board route (without any
+        // route/card/tab change) must also preserve Pause and the selected step.
+        dispatch(&mut vdom, &mut dom, BoardAction::SetBoardVisible(false));
+        assert!(!snap.borrow().is_playing);
+        assert_eq!(snap.borrow().active_step_idx, paused_step_idx);
+        dispatch(&mut vdom, &mut dom, BoardAction::SetBoardVisible(true));
+        assert!(!snap.borrow().is_playing);
+        assert_eq!(snap.borrow().active_step_idx, paused_step_idx);
+        assert_eq!(snap.borrow().active_step_range, paused_step_range);
+        let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert_eq!(dom.node_text(play_btn), "▶ Play Steps");
+        let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+        assert!(dom
+            .attr(svg_id, "class")
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|tok| tok == "duel-board-motion-active"));
+    }
+
+    #[test]
     fn playback_run_state_invalidates_prior_epoch_on_rapid_restart_and_step_change() {
         let mut state = PlaybackRunState::new();
         let steps_a: Rc<[VisualStep]> = Rc::from([]);
@@ -5248,7 +5823,7 @@ mod tests {
 
         #[component]
         fn ResetHarness(props: ResetHarnessProps) -> Element {
-            let mut is_playing = use_signal(|| true);
+            let mut is_playing = use_signal(|| false);
             let mut active_effect_span = use_signal(|| Some(Span::new(10, 42)));
             let mut active_conjunction = use_signal(|| Some(ConjunctionKind::Then));
             let mut timing_guide_open = use_signal(|| true);
@@ -5258,14 +5833,14 @@ mod tests {
             let mut active_step_idx = use_signal(|| Some(5usize));
             let mut active_step_range = use_signal(|| (5usize, 2usize));
 
-            // 1. Card switch (`close_timing_guide = true`) clears all selection signals AND closes Timing Words Guide.
+            // 1. Card switch (`close_timing_guide = true`) clears all selection signals AND closes Timing Words Guide
+            //    while preserving the user's explicit paused/playing state.
             reset_selection_signals_for_card_change(
                 99999999,
                 &props.steps,
                 None,
                 0,
                 true,
-                &mut is_playing,
                 &mut active_effect_span,
                 &mut active_conjunction,
                 &mut timing_guide_open,
@@ -5275,7 +5850,10 @@ mod tests {
                 &mut active_step_range,
             );
 
-            assert!(!*is_playing.peek());
+            assert!(
+                !*is_playing.peek(),
+                "card switch while paused must preserve explicit Pause"
+            );
             assert_eq!(*active_effect_span.peek(), None);
             assert_eq!(*active_conjunction.peek(), None);
             assert!(!*timing_guide_open.peek());
@@ -5297,7 +5875,6 @@ mod tests {
                 None,
                 0,
                 false,
-                &mut is_playing,
                 &mut active_effect_span,
                 &mut active_conjunction,
                 &mut timing_guide_open,
@@ -5306,7 +5883,10 @@ mod tests {
                 &mut active_step_idx,
                 &mut active_step_range,
             );
-            assert!(!*is_playing.peek());
+            assert!(
+                *is_playing.peek(),
+                "live text edits while playing must preserve playing state"
+            );
             assert_eq!(*active_effect_span.peek(), None);
             assert_eq!(*active_conjunction.peek(), None);
             assert!(
@@ -5324,7 +5904,6 @@ mod tests {
                 None,
                 0,
                 true,
-                &mut is_playing,
                 &mut active_effect_span,
                 &mut active_conjunction,
                 &mut timing_guide_open,
@@ -5398,7 +5977,6 @@ mod tests {
                     Some(&meta),
                     0,
                     true,
-                    &mut is_playing,
                     &mut active_effect_span,
                     &mut active_conjunction,
                     &mut timing_guide_open,

@@ -2721,7 +2721,9 @@ describe("Series-10 static card frame & orb preload and Service Worker cache inv
   it("lists every existing /s10/ frame, orb, star, bracket, and property icon asset without broken paths and caches /s10/ in sw.js", () => {
     const publicDir = fileURLToPath(new URL("../public", import.meta.url));
     const swText = fs.readFileSync(
-      fileURLToPath(new URL("../public/sw.js", import.meta.url)),
+      fileURLToPath(
+        new URL("../src/sw/service-worker.template.js", import.meta.url),
+      ),
       "utf8",
     );
 

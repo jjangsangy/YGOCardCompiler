@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ARTWORK_LOCAL_STORAGE_KEY,
   ArtworkPriority,
   HERO_GATE_MAX_WAIT_MS,
   resolveElementArtworkPriority,
@@ -311,33 +312,183 @@ describe("YgoProDeckRateLimiter tiered scheduling", () => {
     offscreenEl.emit("load");
   });
 
-  it("prevents a fast-settling Tile CacheStorage check from preempting an unsettled Hero CacheStorage check", async () => {
+  it("falls back immediately without network dispatches for uncached artwork while offline", async () => {
+    const originalNavigator = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { onLine: false },
+    });
+    try {
+      const limiter = new YgoProDeckRateLimiter({ minSpacingMs: 2 });
+      const artworkUrl =
+        "https://images.ygoprodeck.com/images/cards_cropped/33420078.jpg";
+      const fallback = "data:image/svg+xml,offline-fallback";
+      const el = new MockArtworkElement({
+        "data-artwork-url": artworkUrl,
+        "data-card-id": "33420078",
+        "data-fallback-src": fallback,
+        "data-priority": "hero",
+      });
+
+      limiter.scheduleElement(asElement(el), { isVisible: true });
+      await sleep(8);
+
+      assert.equal(
+        el.getAttribute("href"),
+        fallback,
+        "offline uncached artwork must use the data-fallback-src placeholder",
+      );
+      assert.equal(el.getAttribute("data-artwork-state"), "fallback");
+      assert.equal(el.getAttribute("data-artwork-error"), "true");
+      const telemetry = limiter.getTelemetry();
+      assert.equal(telemetry.dispatchedCount, 0);
+      assert.equal(telemetry.pendingQueueLength, 0);
+      assert.equal(telemetry.fallbackCount, 1);
+      assert.equal(limiter.isCached(artworkUrl), false);
+    } finally {
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, "navigator", originalNavigator);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+    }
+  });
+
+  it("uses the synchronous localStorage URL hint for 0ms fast-path without opening Cache Storage", async () => {
+    const hintedUrl =
+      "https://images.ygoprodeck.com/images/cards_cropped/22222222.jpg";
+    const freshUrl =
+      "https://images.ygoprodeck.com/images/cards_cropped/33333333.jpg";
+
+    const originalCaches = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "caches",
+    );
+    const originalNavigator = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    const originalLocalStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "localStorage",
+    );
+
+    const stored = new Map<string, string>([
+      [ARTWORK_LOCAL_STORAGE_KEY, JSON.stringify([hintedUrl])],
+    ]);
+    let openCalls = 0;
+    let deleteCalls = 0;
+    let putCalls = 0;
+
+    Object.defineProperty(globalThis, "caches", {
+      configurable: true,
+      writable: true,
+      value: {
+        open: async () => {
+          openCalls += 1;
+          return {
+            keys: async () => [],
+            match: async () => undefined,
+            delete: async () => {
+              deleteCalls += 1;
+              return true;
+            },
+            put: async () => {
+              putCalls += 1;
+            },
+          };
+        },
+      },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { serviceWorker: { controller: {} } },
+    });
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          stored.set(key, value);
+        },
+      },
+    });
+
+    try {
+      const limiter = new YgoProDeckRateLimiter({ minSpacingMs: 2 });
+      const el = new MockArtworkElement({
+        "data-artwork-url": hintedUrl,
+        "data-card-id": "22222222",
+        "data-fallback-src": "data:image/svg+xml,cached-fb",
+        "data-priority": "tile",
+      });
+
+      limiter.scheduleElement(asElement(el), { isVisible: true });
+      await sleep(8);
+
+      assert.equal(
+        el.getAttribute("href"),
+        hintedUrl,
+        "localStorage URL hint must assign src/href immediately for the browser HTTP cache",
+      );
+      const telemetry = limiter.getTelemetry();
+      assert.equal(telemetry.dispatchedCount, 0);
+      assert.equal(telemetry.cacheHits, 1);
+      assert.equal(telemetry.memoryCacheHits, 1);
+      assert.equal(limiter.isCached(freshUrl), false);
+      assert.equal(
+        openCalls,
+        0,
+        "art-pointer must never open ygo-ygoprodeck-artwork-v1 Cache Storage",
+      );
+      assert.equal(deleteCalls, 0);
+      assert.equal(putCalls, 0);
+    } finally {
+      if (originalCaches) {
+        Object.defineProperty(globalThis, "caches", originalCaches);
+      } else {
+        delete (globalThis as { caches?: unknown }).caches;
+      }
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, "navigator", originalNavigator);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+      if (originalLocalStorage) {
+        Object.defineProperty(globalThis, "localStorage", originalLocalStorage);
+      } else {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      }
+    }
+  });
+
+  it("dispatches Hero ahead of Tile without any Cache Storage inspection", async () => {
     const heroUrl =
       "https://images.ygoprodeck.com/images/cards_cropped/74677422.jpg";
     const tileUrl =
       "https://images.ygoprodeck.com/images/cards_cropped/55144522.jpg";
 
-    let resolveHeroCacheMatch: ((v: Response | undefined) => void) | null =
-      null;
-    const origCaches = globalThis.caches;
+    const originalCaches = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "caches",
+    );
+    let openCalls = 0;
     Object.defineProperty(globalThis, "caches", {
       configurable: true,
       writable: true,
       value: {
-        open: async () => ({
-          keys: async () => [],
-          match: async (req: Request | string) => {
-            const key = typeof req === "string" ? req : req.url;
-            if (key === heroUrl) {
-              return await new Promise<Response | undefined>((resolve) => {
-                resolveHeroCacheMatch = resolve;
-              });
-            }
-            // Tile resolves immediately (cache miss) BEFORE Hero!
-            return undefined;
-          },
-          delete: async () => true,
-        }),
+        open: async () => {
+          openCalls += 1;
+          return {
+            keys: async () => [],
+            match: async () => undefined,
+            delete: async () => true,
+          };
+        },
       },
     });
 
@@ -364,32 +515,25 @@ describe("YgoProDeckRateLimiter tiered scheduling", () => {
       limiter.scheduleElement(asElement(tileEl), { isVisible: true });
       limiter.endBatch();
 
-      // Tile's CacheStorage miss resolves first, but Hero is still checking CacheStorage ->
-      // Tile MUST wait and not steal slot 0!
       await sleep(8);
+      assert.equal(heroEl.getAttribute("href"), heroUrl);
       assert.equal(
         tileEl.getAttribute("href"),
         "data:image/svg+xml,tile-fb",
-        "Tile must not dispatch ahead of an unsettled Hero CacheStorage check",
+        "Tile must wait behind the Hero dispatch",
       );
-      assert.equal(limiter.getTelemetry().dispatchedCount, 0);
-
-      // Now Hero's CacheStorage miss resolves -> Hero dispatches FIRST!
-      assert.ok(resolveHeroCacheMatch !== null);
-      (resolveHeroCacheMatch as (v: Response | undefined) => void)(undefined);
-      await sleep(5);
-      assert.equal(heroEl.getAttribute("href"), heroUrl);
-      assert.equal(tileEl.getAttribute("href"), "data:image/svg+xml,tile-fb");
+      assert.equal(limiter.getTelemetry().dispatchedCount, 1);
       heroEl.emit("load");
       await sleep(10);
       assert.equal(tileEl.getAttribute("href"), tileUrl);
       tileEl.emit("load");
+      assert.equal(openCalls, 0);
     } finally {
-      Object.defineProperty(globalThis, "caches", {
-        configurable: true,
-        writable: true,
-        value: origCaches,
-      });
+      if (originalCaches) {
+        Object.defineProperty(globalThis, "caches", originalCaches);
+      } else {
+        delete (globalThis as { caches?: unknown }).caches;
+      }
     }
   });
 
@@ -530,5 +674,288 @@ describe("Home page pre-emptive sequential loading & loading animations", () => 
     assert.ok(css.includes('&[data-img-state="loaded"]'));
     assert.ok(css.includes("@keyframes homeShotShimmer"));
     assert.ok(css.includes("@keyframes homeShotSpin"));
+  });
+});
+
+describe("artwork placeholder visibility and reduced-motion invariants", () => {
+  it("schedules offscreen deferred placeholders as non-animating until visibility promotion", async () => {
+    const limiter = new YgoProDeckRateLimiter({ minSpacingMs: 2 });
+    const offscreenUrl =
+      "https://images.ygoprodeck.com/images/cards_cropped/14558127.jpg";
+    const offscreenEl = new MockArtworkElement({
+      "data-artwork-url": offscreenUrl,
+      "data-card-id": "14558127",
+      "data-fallback-src": "data:image/svg+xml,offscreen-fb",
+      "data-priority": "tile",
+    });
+
+    limiter.scheduleElement(asElement(offscreenEl), { isVisible: false });
+    assert.equal(offscreenEl.getAttribute("data-artwork-visible"), "false");
+    assert.equal(offscreenEl.getAttribute("data-artwork-state"), "placeholder");
+    assert.equal(limiter.getTelemetry().dispatchedCount, 0);
+
+    limiter.setElementVisibility(asElement(offscreenEl), true);
+    assert.equal(offscreenEl.getAttribute("data-artwork-visible"), "true");
+    assert.equal(offscreenEl.getAttribute("data-artwork-state"), "loading");
+    await sleep(5);
+    assert.equal(offscreenEl.getAttribute("href"), offscreenUrl);
+    offscreenEl.emit("load");
+  });
+
+  it("gates tile shimmer/ring animations on visibility and keeps loading animations live under reduced motion", () => {
+    const stylesCssPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../styles.css",
+    );
+    const css = fs
+      .readFileSync(stylesCssPath, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+
+    interface CssRule {
+      media: string | null;
+      selector: string;
+      body: string;
+    }
+    const rules: CssRule[] = [];
+    const scan = (start: number, end: number, media: string | null): void => {
+      let index = start;
+      while (index < end) {
+        while (index < end && /\s/.test(css[index])) index += 1;
+        if (index >= end) return;
+        if (css.startsWith("/*", index)) {
+          const close = css.indexOf("*/", index + 2);
+          index = close < 0 ? end : close + 2;
+          continue;
+        }
+        if (css.startsWith("@media", index)) {
+          const open = css.indexOf("{", index);
+          if (open < 0) return;
+          const condition = css.slice(index + 6, open).trim();
+          let depth = 1;
+          let cursor = open + 1;
+          while (cursor < end && depth > 0) {
+            if (css[cursor] === "{") depth += 1;
+            else if (css[cursor] === "}") depth -= 1;
+            cursor += 1;
+          }
+          scan(open + 1, cursor - 1, condition);
+          index = cursor;
+          continue;
+        }
+        if (css[index] === "@") {
+          const open = css.indexOf("{", index);
+          const semi = css.indexOf(";", index);
+          if (open < 0 || (semi >= 0 && semi < open)) {
+            index = semi < 0 ? end : semi + 1;
+            continue;
+          }
+          let depth = 1;
+          let cursor = open + 1;
+          while (cursor < end && depth > 0) {
+            if (css[cursor] === "{") depth += 1;
+            else if (css[cursor] === "}") depth -= 1;
+            cursor += 1;
+          }
+          index = cursor;
+          continue;
+        }
+        const open = css.indexOf("{", index);
+        if (open < 0 || open >= end) return;
+        const selector = css.slice(index, open).trim();
+        let depth = 1;
+        let cursor = open + 1;
+        while (cursor < end && depth > 0) {
+          if (css[cursor] === "{") depth += 1;
+          else if (css[cursor] === "}") depth -= 1;
+          cursor += 1;
+        }
+        const body = css.slice(open + 1, cursor - 1);
+        rules.push({ media, selector, body });
+        index = cursor;
+      }
+    };
+    scan(0, css.length, null);
+
+    const animationRules = rules.filter(
+      (rule) =>
+        rule.selector.includes(".mdm-tile-art-wrap") &&
+        /animation(?:-name)?\s*:/.test(rule.body) &&
+        /ygo-art-(?:shimmer-sweep|ring-spin)/.test(rule.body),
+    );
+    assert.ok(animationRules.length >= 2);
+    for (const rule of animationRules) {
+      assert.equal(rule.media, null);
+      const selectors = rule.selector.split(",").map((part) => part.trim());
+      assert.ok(selectors.length > 0);
+      for (const selector of selectors) {
+        assert.ok(
+          selector.includes('.mdm-tile-art-wrap[data-artwork-visible="true"]'),
+          `animation selector must require visible artwork: ${selector}`,
+        );
+      }
+    }
+
+    const reducedMotionRules = rules.filter((rule) =>
+      (rule.media ?? "").includes("prefers-reduced-motion"),
+    );
+    const loadingLiveSelectors = [
+      ".mdm-tile-art-wrap::before",
+      ".mdm-tile-art-wrap::after",
+      ".card-list-loading-spinner",
+      ".ygo-art-skeleton-shimmer",
+      ".ygo-art-skeleton-pulse-ring",
+      ".ygo-art-skeleton-pulse-core",
+    ];
+    for (const rule of reducedMotionRules) {
+      for (const selector of loadingLiveSelectors) {
+        if (!rule.selector.includes(selector)) continue;
+        assert.ok(
+          !/animation(?:-name)?\s*:\s*none/i.test(rule.body),
+          `reduced motion must keep functional loading animation live for ${selector}`,
+        );
+      }
+    }
+
+    const skeletonLoadingRules = rules.filter(
+      (rule) =>
+        /animation(?:-name)?\s*:/.test(rule.body) &&
+        /ygo-(?:svg-art-shimmer|art-ring-spin(?:-reverse)?)/.test(rule.body) &&
+        /data-artwork-state="loading"|:not\(/.test(rule.selector),
+    );
+    assert.ok(skeletonLoadingRules.length >= 3);
+    for (const rule of skeletonLoadingRules) {
+      assert.equal(
+        rule.media,
+        null,
+        `functional loading animation must be unconditional: ${rule.selector}`,
+      );
+      assert.ok(
+        rule.selector.includes('.mdm-tile-art-wrap[data-artwork-visible="true"]') ||
+          rule.selector.includes(".ygo-card-artwork-image"),
+        `loading animation must be gated on an artwork loading state: ${rule.selector}`,
+      );
+    }
+
+    const restingTileRules = rules.filter(
+      (rule) =>
+        rule.selector.includes(".mdm-tile-art-wrap[data-artwork-visible=\"false\"]") &&
+        /animation\s*:\s*none/.test(rule.body),
+    );
+    assert.ok(
+      restingTileRules.length >= 1,
+      "resting tile artwork must keep animations stopped at rest",
+    );
+  });
+
+  it("loads artwork through the browser HTTP cache with no SW warm requests or Cache Storage writes after controllerchange", async () => {
+    const heroUrl =
+      "https://images.ygoprodeck.com/images/cards_cropped/24640001.jpg";
+    const originalNavigator = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    const originalCaches = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "caches",
+    );
+    const originalFetch = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+
+    const listeners = new Map<string, Array<() => void>>();
+    const container = {
+      controller: null as unknown,
+      addEventListener: (type: string, listener: () => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      },
+      removeEventListener: () => {},
+    };
+    let openCalls = 0;
+    let fetchCalls = 0;
+
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { serviceWorker: container },
+    });
+    Object.defineProperty(globalThis, "caches", {
+      configurable: true,
+      writable: true,
+      value: {
+        open: async () => {
+          openCalls += 1;
+          return {
+            keys: async () => [],
+            match: async () => undefined,
+            put: async () => {},
+          };
+        },
+      },
+    });
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      writable: true,
+      value: async () => {
+        fetchCalls += 1;
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff]));
+      },
+    });
+
+    try {
+      const limiter = new YgoProDeckRateLimiter({ minSpacingMs: 2 });
+      const heroEl = new MockArtworkElement({
+        "data-artwork-url": heroUrl,
+        "data-card-id": "24640001",
+        "data-fallback-src": "data:image/svg+xml,hero-fb",
+        "data-priority": "hero",
+      });
+
+      limiter.scheduleElement(asElement(heroEl), { isVisible: true });
+      await sleep(8);
+      assert.equal(heroEl.getAttribute("href"), heroUrl);
+
+      // The SW takes control while the pre-control image is still in flight.
+      container.controller = {};
+      for (const listener of listeners.get("controllerchange") ?? []) {
+        listener();
+      }
+      assert.equal(heroEl.getAttribute("data-artwork-state"), "loading");
+
+      heroEl.emit("load");
+      assert.equal(heroEl.getAttribute("data-artwork-state"), "loaded");
+      assert.equal(limiter.isCached(heroUrl), true);
+
+      await sleep(200);
+      assert.equal(
+        openCalls,
+        0,
+        "settled artwork must not be persisted into Cache Storage",
+      );
+      assert.equal(
+        fetchCalls,
+        0,
+        "art-pointer must rely on the element HTTP load, not SW warm fetches",
+      );
+      assert.equal(
+        listeners.get("controllerchange")?.length ?? 0,
+        0,
+        "art-pointer must not register SW warm listeners",
+      );
+    } finally {
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, "navigator", originalNavigator);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+      if (originalCaches) {
+        Object.defineProperty(globalThis, "caches", originalCaches);
+      } else {
+        delete (globalThis as { caches?: unknown }).caches;
+      }
+      if (originalFetch) {
+        Object.defineProperty(globalThis, "fetch", originalFetch);
+      } else {
+        delete (globalThis as { fetch?: unknown }).fetch;
+      }
+    }
   });
 });

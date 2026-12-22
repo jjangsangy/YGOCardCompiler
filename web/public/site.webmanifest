@@ -2,26 +2,96 @@
   "name": "YGO Card Compiler — Yu-Gi-Oh! Effect & Ruling Guide",
   "short_name": "YGO Card Compiler",
   "description": "Yu-Gi-Oh! PSCT Syntax Highlighter, Ruling-Accurate Card Requirement Resolver, and 2D Mechanic Visualizer.",
+  "id": "/",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
   "background_color": "#070a12",
   "theme_color": "#070a12",
+  "categories": ["education", "games", "utilities"],
   "icons": [
-    {
-      "src": "/favicon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
-    },
     {
       "src": "/icon-192.png",
       "sizes": "192x192",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "/icon-512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/images/home/dragoon/effect-breakdown.webp",
+      "sizes": "1600x900",
+      "type": "image/webp",
+      "form_factor": "wide",
+      "label": "YGO Card Compiler Home on desktop showing a color-coded Yu-Gi-Oh! card effect breakdown"
+    },
+    {
+      "src": "/images/home/dragoon/board-playthrough-800w.webp",
+      "sizes": "800x450",
+      "type": "image/webp",
+      "form_factor": "narrow",
+      "label": "YGO Card Compiler Home on mobile showing the live Duel Board playthrough"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Browse Cards",
+      "short_name": "Browse",
+      "description": "Search and browse the full Yu-Gi-Oh! card database",
+      "url": "/browse",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Duelist Bootcamp",
+      "short_name": "Bootcamp",
+      "description": "Learn card effects, chains, and summoning step by step",
+      "url": "/bootcamp",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Custom Card Studio",
+      "short_name": "Studio",
+      "description": "Write and visualize custom Yu-Gi-Oh! card effects",
+      "url": "/studio",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

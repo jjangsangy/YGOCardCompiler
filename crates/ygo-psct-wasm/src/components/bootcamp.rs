@@ -55,14 +55,15 @@ use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::duel_board::{
     apply_effect_entry_stop_to_signals, apply_playthrough_stop_to_signals,
-    collect_effect_step_starts, count_pendulum_visual_steps, resolve_autoplay_stops,
-    resolve_effect_entry_selection_at_stop, resolve_initial_card_entry_selection,
-    resolve_or_compute_board_meta_cached, BoardMetaCacheEntry, CachedBoardMeta, DuelBoardView,
-    PassiveBulletSelection,
+    collect_effect_step_starts, count_pendulum_visual_steps, next_looping_stop_index,
+    resolve_autoplay_stops, resolve_effect_entry_selection_at_stop,
+    resolve_initial_card_entry_selection, resolve_or_compute_board_meta_cached,
+    BoardMetaCacheEntry, CachedBoardMeta, DuelBoardView, PassiveBulletSelection,
 };
 use crate::components::psct_inspector::PsctInspectorView;
 use crate::components::{
-    describe_frame_tag_and_slug, resolve_card_art_url_from_ptr, ActiveRequirementQuery,
+    describe_frame_tag_and_slug, resolve_card_art_url_from_ptr, resolve_card_placeholder_url,
+    ActiveRequirementQuery,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1850,7 +1851,6 @@ fn CardAnatomyShowcase(
     let active_step_range = use_signal(|| (0usize, 0usize));
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-    let is_playing = use_signal(|| false);
 
     let card_index_sig = ctx.card_index;
     let compiled = use_memo(move || {
@@ -1892,7 +1892,6 @@ fn CardAnatomyShowcase(
                                 active_step_range,
                                 active_conjunction,
                                 active_query,
-                                is_playing,
                                 svg_id_prefix,
                                 on_toggle_link_marker: move |_: LinkMarkers| {},
                             }
@@ -2365,7 +2364,6 @@ fn PsctDissectorWidget() -> Element {
     let mut active_effect_span = use_signal(|| None::<Span>);
     let mut branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
     let mut active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
-    let mut is_playing = use_signal(|| false);
     let board_meta_cache =
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<BoardMetaCacheEntry>)));
 
@@ -2433,7 +2431,6 @@ fn PsctDissectorWidget() -> Element {
                                         active_effect_span.set(None);
                                         branch_step_filter.set(None);
                                         active_passive_bullet.set(None);
-                                        is_playing.set(false);
                                     },
                                     "{item.tab_label}"
                                 }
@@ -2458,7 +2455,6 @@ fn PsctDissectorWidget() -> Element {
                                 active_step_range,
                                 active_conjunction,
                                 active_query,
-                                is_playing,
                                 active_effect_span: Some(active_effect_span),
                                 board_meta: Some(Rc::clone(&data.board_meta)),
                                 branch_step_filter: Some(branch_step_filter),
@@ -2483,7 +2479,6 @@ fn PsctDissectorWidget() -> Element {
                             active_step_range,
                             active_conjunction,
                             active_query,
-                            is_playing,
                             active_effect_span: Some(active_effect_span),
                             board_meta: Some(Rc::clone(&data.board_meta)),
                             branch_step_filter: Some(branch_step_filter),
@@ -3104,6 +3099,14 @@ fn ChainLifoStepper() -> Element {
                                     let card_opt = idx_rc.get_card(card_ref.card_id);
                                     let art_url = card_opt
                                         .and_then(|c| resolve_card_art_url_from_ptr(c.id, c.art));
+                                    let placeholder_url = card_opt
+                                        .map(|c| {
+                                            resolve_card_placeholder_url(
+                                                card_ref.card_id,
+                                                c.card_type.bits(),
+                                            )
+                                        })
+                                        .unwrap_or_default();
                                     let cid = card_ref.card_id;
 
                                     rsx! {
@@ -3149,11 +3152,15 @@ fn ChainLifoStepper() -> Element {
                                                             },
                                                             if let Some(url) = art_url {
                                                                 img {
-                                                                    src: "{url}",
+                                                                    src: "{placeholder_url}",
+                                                                    "data-artwork-url": "{url}",
+                                                                    "data-fallback-src": "{placeholder_url}",
+                                                                    "data-card-id": "{cid}",
+                                                                    "data-artwork-state": "placeholder",
                                                                     alt: "{card_ref.short_name}",
+                                                                    decoding: "async",
                                                                     width: "52",
                                                                     height: "52",
-                                                                    decoding: "async",
                                                                     class: "bootcamp-chain-art-img",
                                                                 }
                                                             } else {
@@ -3696,6 +3703,11 @@ impl PartialEq for CompiledSpotlightData {
 }
 
 #[inline]
+fn inline_board_default_playing() -> bool {
+    false
+}
+
+#[inline]
 fn inline_board_is_mounted(
     show_all: bool,
     active_show_all_board: Option<&str>,
@@ -3705,15 +3717,140 @@ fn inline_board_is_mounted(
 }
 
 #[inline]
+fn apply_inline_board_scenario_tab_selection(
+    playback_epoch: &Rc<Cell<u64>>,
+    selected_idx: Signal<usize>,
+    index: usize,
+) {
+    // Switching scenarios preserves explicit Pause/Play; only the selected scenario and its
+    // refreshed scope/animations change. The epoch bump cancels any in-flight step loop and the
+    // selection-sync effect bumps selection_version so the loop restarts only when playing.
+    playback_epoch.set(playback_epoch.get().wrapping_add(1));
+    let mut selected_idx = selected_idx;
+    selected_idx.set(index);
+}
+
+#[inline]
 fn reconcile_inline_board_unmount(
     is_mounted: bool,
     is_playing: bool,
     playback_epoch: u64,
 ) -> (bool, u64) {
+    // Collapsing/hiding a board cancels its in-flight step loop via the epoch bump while
+    // preserving the user's paused/playing choice across same-route Show All/Focused toggles.
+    // Board CSS/SMIL animations remain active whenever the board is mounted/visible.
     if !is_mounted {
-        (false, playback_epoch.wrapping_add(1))
+        (is_playing, playback_epoch.wrapping_add(1))
     } else {
         (is_playing, playback_epoch)
+    }
+}
+
+/// Snapshot of the user's active step/effect selection inside an embedded board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineBoardSelectionState {
+    active_step_idx: Option<usize>,
+    active_step_range: (usize, usize),
+    active_effect_span: Option<Span>,
+    branch_step_filter: Option<Rc<[usize]>>,
+    active_passive_bullet: Option<PassiveBulletSelection>,
+}
+
+#[derive(Clone, Copy)]
+struct InlineBoardSelectionSignals {
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_effect_span: Signal<Option<Span>>,
+    branch_step_filter: Signal<Option<Rc<[usize]>>>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+}
+
+impl InlineBoardSelectionSignals {
+    fn capture(self) -> InlineBoardSelectionState {
+        InlineBoardSelectionState {
+            active_step_idx: *self.active_step_idx.peek(),
+            active_step_range: *self.active_step_range.peek(),
+            active_effect_span: *self.active_effect_span.peek(),
+            branch_step_filter: self.branch_step_filter.peek().clone(),
+            active_passive_bullet: *self.active_passive_bullet.peek(),
+        }
+    }
+
+    fn restore(mut self, state: &InlineBoardSelectionState) {
+        self.active_step_idx.set(state.active_step_idx);
+        self.active_step_range.set(state.active_step_range);
+        self.active_effect_span.set(state.active_effect_span);
+        self.branch_step_filter
+            .set(state.branch_step_filter.clone());
+        self.active_passive_bullet.set(state.active_passive_bullet);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InlineBoardSelectionAction {
+    /// Same scenario/scene re-entered (e.g. Show All -> Focused Lesson remount): keep live selection.
+    Preserve,
+    /// Different scenario that was previously visited: restore its saved selection.
+    Restore(InlineBoardSelectionState),
+    /// First visit to this scenario: apply its configured entry stop.
+    ApplyInitial,
+}
+
+#[derive(Default)]
+struct InlineBoardSelectionTracker {
+    applied_scenario_id: Option<&'static str>,
+    saved: Vec<(&'static str, InlineBoardSelectionState)>,
+}
+
+impl InlineBoardSelectionTracker {
+    fn reset(&mut self) {
+        self.applied_scenario_id = None;
+        self.saved.clear();
+    }
+
+    fn save_scenario(&mut self, scenario_id: &'static str, state: InlineBoardSelectionState) {
+        if let Some((_, slot)) = self.saved.iter_mut().find(|(id, _)| *id == scenario_id) {
+            *slot = state;
+        } else {
+            self.saved.push((scenario_id, state));
+        }
+    }
+
+    fn select_scenario(&mut self, scenario_id: &'static str) -> InlineBoardSelectionAction {
+        if self.applied_scenario_id == Some(scenario_id) {
+            return InlineBoardSelectionAction::Preserve;
+        }
+        self.applied_scenario_id = Some(scenario_id);
+        match self
+            .saved
+            .iter()
+            .find(|(id, _)| *id == scenario_id)
+            .map(|(_, state)| state.clone())
+        {
+            Some(state) => InlineBoardSelectionAction::Restore(state),
+            None => InlineBoardSelectionAction::ApplyInitial,
+        }
+    }
+}
+
+/// Applies or preserves embedded-board selection state for the scenario-selection sync effect.
+/// Returns `true` when the visible selection changed and playback needs a `selection_version` bump.
+fn sync_inline_board_scenario_selection<F: FnOnce()>(
+    tracker: &mut InlineBoardSelectionTracker,
+    scenario_id: &'static str,
+    signals: InlineBoardSelectionSignals,
+    apply_initial: F,
+) -> bool {
+    match tracker.select_scenario(scenario_id) {
+        InlineBoardSelectionAction::Preserve => false,
+        InlineBoardSelectionAction::Restore(state) => {
+            signals.restore(&state);
+            true
+        }
+        InlineBoardSelectionAction::ApplyInitial => {
+            apply_initial();
+            true
+        }
     }
 }
 
@@ -3734,21 +3871,40 @@ fn InlineBoardDemo(
     let active_step_idx = use_signal(|| Some(0usize));
     let active_step_range = use_signal(|| (0usize, 0usize));
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-    let mut is_playing = use_signal(|| false);
+    // Embedded Bootcamp board demos start PAUSED by default (`▶ Play Steps`); the Play/Pause
+    // control advances steps one by one, while board animations always run on visible boards.
+    let mut is_playing = use_signal(inline_board_default_playing);
     let mut active_effect_span = use_signal(|| None::<Span>);
     let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
     let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+    // Bumped after the scenario selection sync applies the new entry/step signals
+    // so the autoplay loop re-resolves stops for the selected scenario instead of
+    // continuing with stops resolved from the previous scenario's selection.
+    let mut selection_version = use_signal(|| 0u32);
 
     let board_meta_cache =
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<BoardMetaCacheEntry>)));
     let playback_epoch = use_hook(|| Rc::new(Cell::new(0u64)));
+    let selection_tracker = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(
+            InlineBoardSelectionTracker::default(),
+        ))
+    });
+    let selection_signals = InlineBoardSelectionSignals {
+        active_step_idx,
+        active_step_range,
+        active_effect_span,
+        branch_step_filter,
+        active_passive_bullet,
+    };
 
     if *tracked_widget_id.peek() != widget_id {
         tracked_widget_id.set(widget_id);
         tracked_scenarios.set(scenarios);
         playback_epoch.set(playback_epoch.get().wrapping_add(1));
-        is_playing.set(false);
+        is_playing.set(inline_board_default_playing());
         selected_idx.set(0);
+        selection_tracker.borrow_mut().reset();
     }
     if *tracked_show_all.peek() != show_all {
         tracked_show_all.set(show_all);
@@ -3804,6 +3960,10 @@ fn InlineBoardDemo(
 
     // Synchronize initial/tab-switch effect selection using DuelBoardView's canonical entry helpers
     // so every embedded board opens directly on its featured mechanic with live animations active.
+    // Same-scenario remounts (Show All/Focused Lesson toggles, overlay open/close) preserve the
+    // user's selected step/effect span, and returning to a previously visited scenario restores
+    // that scenario's selection instead of resetting to its entry stop.
+    let tracker_for_sync = Rc::clone(&selection_tracker);
     use_effect(move || {
         let cur_scenarios = tracked_scenarios();
         if cur_scenarios.is_empty() {
@@ -3818,57 +3978,72 @@ fn InlineBoardDemo(
         if data.card.id != scenario.card_id {
             return;
         }
-        let meta = data.board_meta.as_ref();
-        let needs_filter = meta.actionable_tabs.len() >= 2;
-        if let Some(tab) = meta.actionable_tabs.get(scenario.initial_effect_index) {
-            let entry = resolve_effect_entry_selection_at_stop(
-                &data.visual_steps,
-                &meta.modal_groups,
-                Some(tab.block_span),
-                tab.step_start,
-                tab.step_count,
-                scenario.initial_stop_offset,
-            );
-            let pin_span = if needs_filter {
-                Some(tab.block_span)
-            } else {
-                entry.entry_passive_bullet().map(|_| tab.block_span)
-            };
-            active_effect_span.set(pin_span);
-            apply_effect_entry_stop_to_signals(
-                entry,
-                data.card.id,
-                needs_filter,
-                Some(branch_step_filter),
-                Some(active_passive_bullet),
-                active_step_idx,
-                active_step_range,
-            );
-        } else {
-            let (pin_span, entry, fallback_filter) =
-                resolve_initial_card_entry_selection(&data.visual_steps, meta);
-            active_effect_span.set(pin_span);
-            apply_effect_entry_stop_to_signals(
-                entry,
-                data.card.id,
-                fallback_filter,
-                Some(branch_step_filter),
-                Some(active_passive_bullet),
-                active_step_idx,
-                active_step_range,
-            );
+        let changed = sync_inline_board_scenario_selection(
+            &mut tracker_for_sync.borrow_mut(),
+            scenario.id,
+            selection_signals,
+            || {
+                let meta = data.board_meta.as_ref();
+                let needs_filter = meta.actionable_tabs.len() >= 2;
+                if let Some(tab) = meta.actionable_tabs.get(scenario.initial_effect_index) {
+                    let entry = resolve_effect_entry_selection_at_stop(
+                        &data.visual_steps,
+                        &meta.modal_groups,
+                        Some(tab.block_span),
+                        tab.step_start,
+                        tab.step_count,
+                        scenario.initial_stop_offset,
+                    );
+                    let pin_span = if needs_filter {
+                        Some(tab.block_span)
+                    } else {
+                        entry.entry_passive_bullet().map(|_| tab.block_span)
+                    };
+                    active_effect_span.set(pin_span);
+                    apply_effect_entry_stop_to_signals(
+                        entry,
+                        data.card.id,
+                        needs_filter,
+                        Some(branch_step_filter),
+                        Some(active_passive_bullet),
+                        active_step_idx,
+                        active_step_range,
+                    );
+                } else {
+                    let (pin_span, entry, fallback_filter) =
+                        resolve_initial_card_entry_selection(&data.visual_steps, meta);
+                    active_effect_span.set(pin_span);
+                    apply_effect_entry_stop_to_signals(
+                        entry,
+                        data.card.id,
+                        fallback_filter,
+                        Some(branch_step_filter),
+                        Some(active_passive_bullet),
+                        active_step_idx,
+                        active_step_range,
+                    );
+                }
+            },
+        );
+        if changed {
+            let next_selection_version = selection_version.peek().wrapping_add(1);
+            selection_version.set(next_selection_version);
         }
     });
 
-    // Terminate any in-flight autoplay task immediately whenever this board collapses
-    // (via Show All toggle, Collapse Board button, or launching another board in Show All mode).
+    // Cancel any in-flight step loop immediately whenever this board collapses (via Show All
+    // toggle, Collapse Board button, or launching another board in Show All mode), while
+    // preserving the user's paused/playing state across same-route unmount/remount toggles.
+    // On remount, bumping selection_version re-triggers the epoch-guarded loop only if playing.
     let epoch_for_mount = Rc::clone(&playback_epoch);
+    let was_mounted_sig = use_hook(|| std::cell::Cell::new(is_mounted));
     use_effect(move || {
         let mounted = inline_board_is_mounted(
             tracked_show_all(),
             active_show_all_board(),
             tracked_widget_id(),
         );
+        let was_mounted = was_mounted_sig.replace(mounted);
         if !mounted {
             let (next_playing, next_epoch) =
                 reconcile_inline_board_unmount(false, *is_playing.peek(), epoch_for_mount.get());
@@ -3876,22 +4051,29 @@ fn InlineBoardDemo(
             if *is_playing.peek() != next_playing {
                 is_playing.set(next_playing);
             }
+        } else if !was_mounted {
+            epoch_for_mount.set(epoch_for_mount.get().wrapping_add(1));
+            let next_selection_version = selection_version.peek().wrapping_add(1);
+            selection_version.set(next_selection_version);
         }
     });
 
-    // Epoch-guarded local autoplay effect reusing DuelBoardView's exact stop sequence.
+    // Epoch-guarded continuous local autoplay effect reusing DuelBoardView's exact stop sequence.
     let epoch_for_effect = Rc::clone(&playback_epoch);
     use_effect(move || {
+        // Subscribe to scenario selection, compiled data, and the post-sync selection
+        // version so switching tabs while already playing restarts the loop with the
+        // new scenario's stops and selection signals.
+        let _scenario_idx = selected_idx();
+        let _selection_version = selection_version();
         let playing = is_playing();
         let next_epoch = epoch_for_effect.get().wrapping_add(1);
         epoch_for_effect.set(next_epoch);
         if !playing {
             return;
         }
-        let compiled_guard = compiled.peek();
-        let Some(data) = compiled_guard.as_ref() else {
-            drop(compiled_guard);
-            is_playing.set(false);
+        let compiled_value = compiled();
+        let Some(data) = compiled_value.as_ref() else {
             return;
         };
         let cur_effect_span = *active_effect_span.peek();
@@ -3908,28 +4090,27 @@ fn InlineBoardDemo(
         );
         let play_card_id = data.card.id;
         drop(cur_filter);
-        drop(compiled_guard);
+        drop(compiled_value);
         if autoplay_stops.is_empty() {
-            is_playing.set(false);
             return;
         }
         let epoch_for_task = Rc::clone(&epoch_for_effect);
         spawn(async move {
-            for stop in autoplay_stops {
+            let stop_count = autoplay_stops.len();
+            let mut stop_index = 0usize;
+            while let Some(next_index) = next_looping_stop_index(stop_index, stop_count) {
                 if !*is_playing.peek() || epoch_for_task.get() != next_epoch {
                     break;
                 }
                 apply_playthrough_stop_to_signals(
-                    stop,
+                    autoplay_stops[stop_index],
                     play_card_id,
                     active_passive_bullet,
                     active_step_idx,
                     active_step_range,
                 );
                 sleep_ms(1200).await;
-            }
-            if epoch_for_task.get() == next_epoch {
-                is_playing.set(false);
+                stop_index = next_index;
             }
         });
     });
@@ -4024,6 +4205,8 @@ fn InlineBoardDemo(
                                     "bootcamp-tab-pill"
                                 };
                                 let epoch_for_click = Rc::clone(&playback_epoch);
+                                let tracker_for_click = Rc::clone(&selection_tracker);
+                                let signals_for_click = selection_signals;
                                 rsx! {
                                     button {
                                         key: "{widget_id}-tab-{sc.id}",
@@ -4032,9 +4215,17 @@ fn InlineBoardDemo(
                                         "aria-selected": "{is_sel}",
                                         class: "{btn_cls}",
                                         onclick: move |_| {
-                                            epoch_for_click.set(epoch_for_click.get().wrapping_add(1));
-                                            is_playing.set(false);
-                                            selected_idx.set(i);
+                                            if i != safe_idx {
+                                                tracker_for_click.borrow_mut().save_scenario(
+                                                    scenarios[safe_idx].id,
+                                                    signals_for_click.capture(),
+                                                );
+                                            }
+                                            apply_inline_board_scenario_tab_selection(
+                                                &epoch_for_click,
+                                                selected_idx,
+                                                i,
+                                            );
                                         },
                                         "{sc.tab_label}"
                                     }
@@ -4079,6 +4270,7 @@ fn InlineBoardDemo(
                                         active_step_range,
                                         active_query,
                                         is_playing,
+                                        selection_version: Some(selection_version),
                                         is_visible: true,
                                         card_index: Some(ctx.card_index),
                                         card_id: data.card.id,
@@ -4771,7 +4963,502 @@ fn GlossaryFieldGuide(initial_query: String) -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{inline_board_is_mounted, reconcile_inline_board_unmount};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use dioxus::prelude::*;
+
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::gist::extract_card_gist;
+    use ygo_psct_core::types::Span;
+    use ygo_psct_core::visualizer::VisualStep;
+
+    use super::{
+        apply_inline_board_scenario_tab_selection, inline_board_default_playing,
+        inline_board_is_mounted, reconcile_inline_board_unmount,
+        sync_inline_board_scenario_selection, InlineBoardDemo, InlineBoardSelectionAction,
+        InlineBoardSelectionSignals, InlineBoardSelectionState, InlineBoardSelectionTracker,
+        BOARD_SPOTLIGHT_SCENARIOS,
+    };
+    use crate::components::duel_board::{
+        next_looping_stop_index, resolve_autoplay_stops, resolve_effect_entry_selection_at_stop,
+        resolve_initial_card_entry_selection, resolve_or_compute_board_meta_cached,
+        BoardMetaCacheEntry, PassiveBulletSelection, PlaythroughStop,
+    };
+
+    #[test]
+    fn embedded_board_defaults_paused_and_unmount_preserves_play_state_while_cancelling_loop() {
+        assert!(
+            !inline_board_default_playing(),
+            "embedded Bootcamp board views must default to PAUSED (▶ Play Steps)"
+        );
+        // Unmount/collapse cancels any in-flight loop via the epoch bump while preserving the
+        // user's explicit paused/playing choice across same-route Show All/Focused toggles.
+        let (playing_after, epoch_after) = reconcile_inline_board_unmount(false, true, 3);
+        assert!(playing_after);
+        assert_ne!(epoch_after, 3);
+        let (paused_after, paused_epoch) = reconcile_inline_board_unmount(false, false, 3);
+        assert!(!paused_after);
+        assert_ne!(paused_epoch, 3);
+    }
+
+    #[test]
+    fn inline_board_demo_starts_paused_with_animations_active_in_dom() {
+        use crate::app::AppContext;
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+
+        #[component]
+        fn InlineBoardDemoHarness() -> Element {
+            let _ctx = AppContext::use_test_context_provider();
+            let active_show_all_board = use_signal(|| None::<&'static str>);
+            rsx! {
+                InlineBoardDemo {
+                    widget_id: "test-inline-board",
+                    title: "Test Inline Board",
+                    scenarios: &BOARD_SPOTLIGHT_SCENARIOS,
+                    show_all: false,
+                    active_show_all_board,
+                }
+            }
+        }
+
+        let mut vdom = VirtualDom::new(InlineBoardDemoHarness);
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        let play_btn = dom
+            .find_by_attr(0, "id", Some("play-all-steps-btn"))
+            .first()
+            .copied()
+            .expect("InlineBoardDemo must render #play-all-steps-btn");
+        assert_eq!(
+            dom.node_text(play_btn),
+            "▶ Play Steps",
+            "InlineBoardDemo must default to PAUSED"
+        );
+        assert_eq!(dom.attr(play_btn, "disabled"), None);
+        let tab_pills = dom.find_by_class(0, "bootcamp-tab-pill");
+        assert!(
+            tab_pills.len() >= 2,
+            "InlineBoardDemo must render scenario tabs for regression coverage"
+        );
+        for &pill in &tab_pills {
+            assert!(
+                dom.listeners(pill).contains(&"click"),
+                "scenario tab must register a click listener"
+            );
+        }
+        let svg = dom
+            .find_by_attr(0, "id", Some("duel-board-svg"))
+            .first()
+            .copied()
+            .expect("InlineBoardDemo must render #duel-board-svg");
+        assert!(
+            dom.attr(svg, "class")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|tok| tok == "duel-board-motion-active"),
+            "paused InlineBoardDemo must keep board animations active"
+        );
+        let indefinite = ["animate", "animateMotion", "animateTransform", "set"]
+            .iter()
+            .flat_map(|tag| dom.find_by_tag(0, tag))
+            .filter(|&id| dom.attr(id, "repeatCount") == Some("indefinite"))
+            .count();
+        assert!(
+            indefinite > 0,
+            "paused InlineBoardDemo must keep live looping SMIL VFX"
+        );
+    }
+
+    #[test]
+    fn inline_board_scenario_selection_preserves_paused_state_and_bumps_epoch() {
+        use crate::app::AppContext;
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+
+        let snap = Rc::new(RefCell::new((false, 7u64, 0usize)));
+        let snap_in = Rc::clone(&snap);
+
+        #[derive(Props, Clone)]
+        struct ScenarioSelectionHarnessProps {
+            snap: Rc<RefCell<(bool, u64, usize)>>,
+        }
+        impl PartialEq for ScenarioSelectionHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.snap, &other.snap)
+            }
+        }
+
+        #[component]
+        fn ScenarioSelectionHarness(props: ScenarioSelectionHarnessProps) -> Element {
+            let _ctx = AppContext::use_test_context_provider();
+            let is_playing = use_signal(|| false);
+            let selected_idx = use_signal(|| 0usize);
+            let playback_epoch = use_hook(|| Rc::new(Cell::new(7u64)));
+            // Simulate an explicit Pause, then scenario-tab selection through the exact handler
+            // helper used by InlineBoardDemo's onclick closure.
+            let mut is_playing_sig = is_playing;
+            is_playing_sig.set(false);
+            apply_inline_board_scenario_tab_selection(&playback_epoch, selected_idx, 1);
+            *props.snap.borrow_mut() = (is_playing(), playback_epoch.get(), selected_idx());
+            rsx! { div { "scenario" } }
+        }
+
+        let mut vdom = VirtualDom::new_with_props(
+            ScenarioSelectionHarness,
+            ScenarioSelectionHarnessProps { snap: snap_in },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        let (playing, epoch, idx) = *snap.borrow();
+        assert!(
+            !playing,
+            "scenario tab selection must preserve explicit Pause"
+        );
+        assert_ne!(epoch, 7, "scenario tab selection must bump playback epoch");
+        assert_eq!(
+            idx, 1,
+            "scenario tab selection must update the selected scenario"
+        );
+    }
+
+    #[test]
+    fn embedded_board_scenarios_resolve_looping_stops_after_selection_sync() {
+        // Mirrors the post-sync selection resolution used by InlineBoardDemo's autoplay
+        // effect: every Bootcamp lab scenario must resolve its own non-empty looping
+        // stop sequence (and never keep a stale previous-scenario stop list).
+        let index = CardIndex::cached_corpus_index();
+        let mut previous_first_stops: Option<Vec<PlaythroughStop>> = None;
+        for scenario in BOARD_SPOTLIGHT_SCENARIOS {
+            let card = index
+                .get_card(scenario.card_id)
+                .unwrap_or_else(|| panic!("scenario {} card missing", scenario.id))
+                .clone();
+            let doc = Rc::new(ygo_psct_core::compile_card(&card, Some(index)));
+            let steps: Rc<[VisualStep]> = Rc::from(
+                doc.all_visual_steps()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            let gist = Rc::new(extract_card_gist(&card, &doc, &steps));
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(card.card_type),
+                None,
+            );
+            let needs_filter = meta.actionable_tabs.len() >= 2;
+            let (pin_span, entry) =
+                if let Some(tab) = meta.actionable_tabs.get(scenario.initial_effect_index) {
+                    let entry = resolve_effect_entry_selection_at_stop(
+                        &steps,
+                        &meta.modal_groups,
+                        Some(tab.block_span),
+                        tab.step_start,
+                        tab.step_count,
+                        scenario.initial_stop_offset,
+                    );
+                    let pin = if needs_filter {
+                        Some(tab.block_span)
+                    } else {
+                        entry.entry_passive_bullet().map(|_| tab.block_span)
+                    };
+                    (pin, entry)
+                } else {
+                    let (pin, entry, _) = resolve_initial_card_entry_selection(&steps, &meta);
+                    (pin, entry)
+                };
+            let filter: Option<Vec<usize>> = (needs_filter && !entry.visible_indices.is_empty())
+                .then(|| entry.visible_indices.clone());
+            let (range, idx) = match entry.entry_stop {
+                Some(PlaythroughStop::Frame(first, count)) => ((first, count), Some(first)),
+                _ => ((0, 0), None),
+            };
+            let stops = resolve_autoplay_stops(
+                &steps,
+                Some(&meta),
+                pin_span,
+                range,
+                idx,
+                filter.as_deref(),
+            );
+            assert!(
+                !stops.is_empty(),
+                "scenario {} must resolve loopable autoplay stops after selection sync",
+                scenario.id
+            );
+            // The continuous loop must visit every resolved stop, wrapping back to 0.
+            let mut seen = vec![false; stops.len()];
+            let mut current = 0usize;
+            seen[current] = true;
+            while let Some(next) = next_looping_stop_index(current, stops.len()) {
+                if next == 0 {
+                    break;
+                }
+                seen[next] = true;
+                current = next;
+            }
+            assert!(
+                seen.iter().all(|&visited| visited),
+                "scenario {} loop must visit every stop exactly once per cycle",
+                scenario.id
+            );
+            if matches!(scenario.id, "boomerang" | "column") {
+                assert!(
+                    stops.len() >= 2,
+                    "scenario {} must cycle multiple steps (got {:?})",
+                    scenario.id,
+                    stops
+                );
+                assert_ne!(
+                    previous_first_stops.as_deref(),
+                    Some(stops.as_slice()),
+                    "scenario {} must resolve its own stops, not a previous scenario's",
+                    scenario.id
+                );
+            }
+            previous_first_stops = Some(stops);
+        }
+    }
+
+    #[test]
+    fn inline_board_selection_tracker_preserves_remount_and_restores_per_scenario_selection() {
+        let mut tracker = InlineBoardSelectionTracker::default();
+        assert_eq!(
+            tracker.select_scenario("spin"),
+            InlineBoardSelectionAction::ApplyInitial
+        );
+        // Same-scenario re-entry (Show All -> Focused Lesson remount) must not reset selection.
+        assert_eq!(
+            tracker.select_scenario("spin"),
+            InlineBoardSelectionAction::Preserve
+        );
+
+        let advanced = InlineBoardSelectionState {
+            active_step_idx: Some(3),
+            active_step_range: (3, 1),
+            active_effect_span: Some(Span::new(10, 20)),
+            branch_step_filter: Some(Rc::<[usize]>::from([1usize, 2, 3])),
+            active_passive_bullet: None,
+        };
+        tracker.save_scenario("spin", advanced.clone());
+        assert_eq!(
+            tracker.select_scenario("omni"),
+            InlineBoardSelectionAction::ApplyInitial
+        );
+        let omni_selection = InlineBoardSelectionState {
+            active_step_idx: Some(1),
+            active_step_range: (1, 2),
+            active_effect_span: Some(Span::new(30, 40)),
+            branch_step_filter: Some(Rc::<[usize]>::from([4usize, 5])),
+            active_passive_bullet: None,
+        };
+        tracker.save_scenario("omni", omni_selection.clone());
+
+        // Returning to a previously visited scenario restores its own selected step/scope.
+        assert_eq!(
+            tracker.select_scenario("spin"),
+            InlineBoardSelectionAction::Restore(advanced)
+        );
+        assert_eq!(
+            tracker.select_scenario("omni"),
+            InlineBoardSelectionAction::Restore(omni_selection)
+        );
+
+        tracker.reset();
+        assert_eq!(
+            tracker.select_scenario("spin"),
+            InlineBoardSelectionAction::ApplyInitial
+        );
+    }
+
+    #[test]
+    fn inline_board_selection_sync_preserves_step_across_remount_and_tab_roundtrip() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+
+        type SelectionOp = Box<dyn FnMut(usize)>;
+
+        #[derive(Props, Clone)]
+        struct SelectionSyncHarnessProps {
+            snapshot: Rc<RefCell<InlineBoardSelectionState>>,
+            op: Rc<RefCell<Option<SelectionOp>>>,
+        }
+        impl PartialEq for SelectionSyncHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.snapshot, &other.snapshot) && Rc::ptr_eq(&self.op, &other.op)
+            }
+        }
+
+        #[component]
+        fn SelectionSyncHarness(props: SelectionSyncHarnessProps) -> Element {
+            let mut active_step_idx = use_signal(|| Some(0usize));
+            let mut active_step_range = use_signal(|| (0usize, 0usize));
+            let mut active_effect_span = use_signal(|| None::<Span>);
+            let mut branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let signals = InlineBoardSelectionSignals {
+                active_step_idx,
+                active_step_range,
+                active_effect_span,
+                branch_step_filter,
+                active_passive_bullet,
+            };
+            let tracker =
+                use_hook(|| Rc::new(RefCell::new(InlineBoardSelectionTracker::default())));
+            *props.snapshot.borrow_mut() = signals.capture();
+
+            let snapshot = Rc::clone(&props.snapshot);
+            let tracker_for_op = Rc::clone(&tracker);
+            *props.op.borrow_mut() = Some(Box::new(move |op: usize| {
+                match op {
+                    0 => {
+                        let changed = sync_inline_board_scenario_selection(
+                            &mut tracker_for_op.borrow_mut(),
+                            "spin",
+                            signals,
+                            || {
+                                signals.restore(&InlineBoardSelectionState {
+                                    active_step_idx: Some(1),
+                                    active_step_range: (1, 1),
+                                    active_effect_span: Some(Span::new(0, 1)),
+                                    branch_step_filter: None,
+                                    active_passive_bullet: None,
+                                });
+                            },
+                        );
+                        assert!(changed, "first scenario selection applies its entry stop");
+                    }
+                    1 => {
+                        active_step_idx.set(Some(3));
+                        active_step_range.set((3, 1));
+                        active_effect_span.set(Some(Span::new(4, 8)));
+                        branch_step_filter.set(Some(Rc::<[usize]>::from([1usize, 2, 3])));
+                    }
+                    2 => {
+                        let changed = sync_inline_board_scenario_selection(
+                            &mut tracker_for_op.borrow_mut(),
+                            "spin",
+                            signals,
+                            || panic!("same-scenario remount must not re-apply its entry stop"),
+                        );
+                        assert!(
+                            !changed,
+                            "same-scenario remount preserves selection unchanged"
+                        );
+                    }
+                    3 => {
+                        tracker_for_op
+                            .borrow_mut()
+                            .save_scenario("spin", signals.capture());
+                        let changed = sync_inline_board_scenario_selection(
+                            &mut tracker_for_op.borrow_mut(),
+                            "omni",
+                            signals,
+                            || {
+                                signals.restore(&InlineBoardSelectionState {
+                                    active_step_idx: Some(0),
+                                    active_step_range: (0, 1),
+                                    active_effect_span: Some(Span::new(1, 2)),
+                                    branch_step_filter: Some(Rc::<[usize]>::from([0usize])),
+                                    active_passive_bullet: None,
+                                });
+                            },
+                        );
+                        assert!(
+                            changed,
+                            "first visit to a new scenario applies its entry stop"
+                        );
+                    }
+                    4 => {
+                        tracker_for_op
+                            .borrow_mut()
+                            .save_scenario("omni", signals.capture());
+                        let changed = sync_inline_board_scenario_selection(
+                            &mut tracker_for_op.borrow_mut(),
+                            "spin",
+                            signals,
+                            || {
+                                panic!("returning to a visited scenario must restore its saved selection")
+                            },
+                        );
+                        assert!(
+                            changed,
+                            "returning to a visited scenario restores saved selection"
+                        );
+                    }
+                    _ => {}
+                }
+                *snapshot.borrow_mut() = signals.capture();
+            }));
+            rsx! { div { "selection-sync" } }
+        }
+
+        let snapshot = Rc::new(RefCell::new(InlineBoardSelectionState {
+            active_step_idx: None,
+            active_step_range: (0, 0),
+            active_effect_span: None,
+            branch_step_filter: None,
+            active_passive_bullet: None,
+        }));
+        let op: Rc<RefCell<Option<SelectionOp>>> = Rc::new(RefCell::new(None));
+        let mut vdom = VirtualDom::new_with_props(
+            SelectionSyncHarness,
+            SelectionSyncHarnessProps {
+                snapshot: Rc::clone(&snapshot),
+                op: Rc::clone(&op),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let run_op = |vdom: &mut VirtualDom,
+                      dom: &mut TestDom,
+                      op: &Rc<RefCell<Option<SelectionOp>>>,
+                      kind: usize| {
+            vdom.in_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
+                if let Some(cb) = op.borrow_mut().as_mut() {
+                    cb(kind);
+                }
+            });
+            vdom.render_immediate(dom);
+            vdom.render_immediate(dom);
+        };
+
+        run_op(&mut vdom, &mut dom, &op, 0);
+        assert_eq!(snapshot.borrow().active_step_idx, Some(1));
+        run_op(&mut vdom, &mut dom, &op, 1);
+        assert_eq!(snapshot.borrow().active_step_idx, Some(3));
+
+        // Step 3 must survive a same-scenario unmount/remount (Show All -> Focused Lesson).
+        run_op(&mut vdom, &mut dom, &op, 2);
+        let after_remount = snapshot.borrow().clone();
+        assert_eq!(after_remount.active_step_idx, Some(3));
+        assert_eq!(after_remount.active_step_range, (3, 1));
+        assert_eq!(after_remount.active_effect_span, Some(Span::new(4, 8)));
+        assert_eq!(
+            after_remount.branch_step_filter.as_deref(),
+            Some(&[1usize, 2, 3][..])
+        );
+
+        // Switching to a fresh scenario applies its entry stop; returning restores spin's step 3.
+        run_op(&mut vdom, &mut dom, &op, 3);
+        assert_eq!(snapshot.borrow().active_step_idx, Some(0));
+        run_op(&mut vdom, &mut dom, &op, 4);
+        let restored = snapshot.borrow().clone();
+        assert_eq!(restored.active_step_idx, Some(3));
+        assert_eq!(restored.active_step_range, (3, 1));
+        assert_eq!(restored.active_effect_span, Some(Span::new(4, 8)));
+        assert_eq!(
+            restored.branch_step_filter.as_deref(),
+            Some(&[1usize, 2, 3][..])
+        );
+    }
 
     #[test]
     fn inline_board_mount_and_autoplay_cancellation_invariants() {
@@ -4800,14 +5487,14 @@ mod tests {
         assert_eq!(reconcile_inline_board_unmount(true, true, 7), (true, 7));
         assert_eq!(reconcile_inline_board_unmount(true, false, 7), (false, 7));
 
-        // Unmounting/collapsing an actively playing board MUST stop playback and bump epoch
-        // so any sleeping async autoplay loop terminates before mutating step signals.
+        // Unmounting/collapsing cancels any sleeping loop via the epoch bump while preserving
+        // the user's explicit paused/playing choice across same-route remount toggles.
         let (playing_after, epoch_after) = reconcile_inline_board_unmount(false, true, 7);
-        assert!(!playing_after);
+        assert!(playing_after);
         assert_ne!(epoch_after, 7);
         assert_eq!(epoch_after, 8);
 
-        // Unmounting even while paused still bumps epoch safely (including wrapping u64::MAX).
+        // Unmounting even while paused bumps epoch safely (including wrapping u64::MAX).
         assert_eq!(
             reconcile_inline_board_unmount(false, false, u64::MAX),
             (false, 0)

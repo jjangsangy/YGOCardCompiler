@@ -443,8 +443,8 @@ pub fn CardSvgView(
     active_step_range: Signal<(usize, usize)>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
-    is_playing: Signal<bool>,
     on_toggle_link_marker: EventHandler<LinkMarkers>,
+    #[props(default)] selection_version: Option<Signal<u32>>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] timing_guide_open: Option<Signal<bool>>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
@@ -1024,7 +1024,7 @@ pub fn CardSvgView(
                                     active_conjunction,
                                     timing_guide_open,
                                     active_query,
-                                    is_playing,
+                                    selection_version,
                                     active_effect_span,
                                     default_passive_span,
                                     board_meta: board_meta.clone(),
@@ -1090,7 +1090,7 @@ pub fn CardSvgView(
                                 active_conjunction,
                                 timing_guide_open,
                                 active_query,
-                                is_playing,
+                                selection_version,
                                 active_effect_span,
                                 default_passive_span,
                                 board_meta: board_meta.clone(),
@@ -1938,6 +1938,7 @@ mod tests {
         ] {
             for forbidden_prop in [
                 "animation",
+                "animation-name",
                 "animation-duration",
                 "animation-play-state",
                 "transform",
@@ -1965,7 +1966,6 @@ mod tests {
             let active_step_range = use_signal(|| (0usize, 0usize));
             let active_conjunction = use_signal(|| None::<ConjunctionKind>);
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-            let is_playing = use_signal(|| false);
             let empty_steps: Rc<[VisualStep]> = Rc::from([]);
             rsx! {
                 CardSvgView {
@@ -1980,7 +1980,6 @@ mod tests {
                     active_step_range,
                     active_conjunction,
                     active_query,
-                    is_playing,
                     on_toggle_link_marker: move |_| {},
                     svg_id_prefix: props.svg_id_prefix,
                     is_hover_preview: props.is_hover_preview,
@@ -2071,7 +2070,6 @@ mod tests {
             let active_step_range = use_signal(|| (0usize, 0usize));
             let active_conjunction = use_signal(|| None::<ConjunctionKind>);
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-            let is_playing = use_signal(|| false);
             let empty_steps: Rc<[VisualStep]> = Rc::from([]);
             let (card, doc) = &props.cards[active_idx()];
             rsx! {
@@ -2087,7 +2085,6 @@ mod tests {
                     active_step_range,
                     active_conjunction,
                     active_query,
-                    is_playing,
                     on_toggle_link_marker: move |_| {},
                 }
             }

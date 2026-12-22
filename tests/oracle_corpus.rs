@@ -405,18 +405,40 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
     );
     assert_eq!(dispatched_in_1s, 15);
 
-    // 3. Verify Service Worker (`web/public/sw.js`) caches `images.ygoprodeck.com` and `art-pointer.ts`
+    // 3. Verify the retained Service Worker source (`web/src/sw/service-worker.template.js`, which the
+    //    build renders into `dist/sw.js`) leaves `images.ygoprodeck.com` artwork to the browser HTTP
+    //    cache, migrates obsolete opaque artwork Cache Storage entries, and `art-pointer.ts`
     //    has zero redundant `new Image()` probes or dummy `new Response("cached")` text entries
-    let sw_js = std::fs::read_to_string(root.join("web/public/sw.js"))
-        .expect("web/public/sw.js must exist");
+    let sw_js = std::fs::read_to_string(root.join("web/src/sw/service-worker.template.js"))
+        .expect("web/src/sw/service-worker.template.js must exist");
     assert!(
-        sw_js.contains("images.ygoprodeck.com") && sw_js.contains("addEventListener(\"fetch\""),
-        "sw.js must intercept and cache images.ygoprodeck.com artwork requests"
+        sw_js.contains("images.ygoprodeck.com")
+            && sw_js.contains("addEventListener(\"fetch\"")
+            && sw_js.contains("cleanupObsoleteArtworkCaches")
+            && sw_js.contains("ygo-ygoprodeck-artwork-v1"),
+        "service-worker template must leave images.ygoprodeck.com artwork to the browser HTTP cache and migrate obsolete artwork Cache Storage"
     );
     assert!(
-        sw_js.contains("inFlightArtworkFetches"),
-        "sw.js must coalesce concurrent in-flight artwork fetches"
+        !sw_js.contains("inFlightArtworkFetches"),
+        "service-worker template must not coalesce or store opaque artwork fetches in Cache Storage"
     );
+    for required_sw_data_token in [
+        "RELEASE_DESCRIPTOR_URL",
+        "runDataCatalogRevalidation",
+        "ensureDataCached",
+        "X-Ygo-Data-Revision",
+        "X-Ygo-Data-Schema",
+        "X-Ygo-Data-Source",
+        "X-Ygo-Data-Persisted",
+        "STATIC_ASSET_CACHE_NAME",
+        "__ygo_static_rev",
+        "pruneStaleStaticEntries",
+    ] {
+        assert!(
+            sw_js.contains(required_sw_data_token),
+            "service-worker template must contain release-aware data/static policy token '{required_sw_data_token}'"
+        );
+    }
 
     let art_pointer_ts = std::fs::read_to_string(root.join("web/src/art-pointer.ts"))
         .expect("web/src/art-pointer.ts must exist");
@@ -549,20 +571,40 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         );
     }
 
-    // 5. Verify 24h client cache, binary version header validation, self-healing network retry, Gzip decompression, and popularity sidecar
+    // 5. Verify release-aware SW Cache Storage policy, binary version header validation,
+    //    self-healing network retry, Gzip/Zstd decompression, migration, and popularity sidecar
+    let sw_protocol_ts = std::fs::read_to_string(root.join("web/src/sw/protocol.ts"))
+        .expect("web/src/sw/protocol.ts must exist");
+    for required_protocol_token in [
+        "export const PWA_INDEX_SNAPSHOT_VERSION = 3;",
+        "export const PWA_DATA_SCHEMA_VERSION = 1;",
+        "export const PWA_DATA_CACHE_NAME = \"ygo-data-v1\";",
+        "export const PWA_STATIC_ASSET_CACHE_NAME = \"ygo-static-assets-v1\";",
+    ] {
+        assert!(
+            sw_protocol_ts.contains(required_protocol_token),
+            "sw/protocol.ts must contain '{required_protocol_token}'"
+        );
+    }
     let idb_cache_ts = std::fs::read_to_string(root.join("web/src/index-idb-cache.ts"))
         .expect("web/src/index-idb-cache.ts must exist");
     for required_idb_token in [
         "cards-index-r13-v3",
         "popularity-sidecar-v3",
-        "EXPECTED_INDEX_SNAPSHOT_VERSION = 3",
+        "EXPECTED_INDEX_SNAPSHOT_VERSION = PWA_INDEX_SNAPSHOT_VERSION",
         "maybeDecompressGzip",
         "DecompressionStream(\"gzip\")",
         "isValidIndexBuffer",
         "pruneStaleIndexKeys",
         "forceRefresh",
         "loadLocalPopularityWithCache",
-        "86_400_000",
+        "loadIndexBinWithCache",
+        "X-Ygo-Expected-Data-Schema",
+        "X-Ygo-Expected-Index-Snapshot",
+        "X-Ygo-Data-Bypass",
+        "x-ygo-data-persisted",
+        "isSwPersistedResponse",
+        "storeNonSwFallback",
         "/data/popularity.bin",
     ] {
         assert!(
@@ -570,6 +612,12 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
             "index-idb-cache.ts must contain '{required_idb_token}'"
         );
     }
+    assert!(
+        !idb_cache_ts.contains("86_400_000")
+            && !idb_cache_ts.contains("CACHE_TTL_MS")
+            && !idb_cache_ts.contains("MAX_CACHE_AGE_MS"),
+        "index-idb-cache.ts must use release-aware SW cache revalidation instead of TTL-only freshness forcing"
+    );
     for forbidden_idb_token in [
         "db.ygoprodeck.com/api/v7/cardinfo.php",
         "staple=yes&misc=yes",

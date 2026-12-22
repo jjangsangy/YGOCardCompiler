@@ -1,8 +1,17 @@
 import {
   applyHomeThemeToDocument,
+  collectLoadedHomeImageUrls,
+  findCachedHomeTheme,
   findHomeThemeBySlug,
+  formatCachedHomeThemeSlugs,
+  HOME_THEME_CACHED_STORAGE_KEY,
+  HOME_THEME_CACHE_RELEASE_STORAGE_KEY,
   HOME_THEME_STORAGE_KEY,
   HOME_THEMES,
+  type HomeCachedAssetEntry,
+  isHomeThemeCached,
+  parseCachedHomeThemeSlugs,
+  parseHomeCachedAssetKey,
   pickRandomHomeTheme,
 } from "./home-themes";
 import {
@@ -32,6 +41,44 @@ import {
   type PopularityLoadTelemetry,
   type StreamProgress,
 } from "./index-idb-cache";
+import {
+  BOOT_ERROR_USER_MESSAGE,
+  sanitizeBootErrorMessage,
+} from "./boot-error";
+import {
+  clearAdoptedUpdateRelease,
+  hasAdoptedUpdateRelease,
+  setAdoptedUpdateRelease,
+} from "./sw/update-adoption";
+export { UPDATE_ADOPTION_STORAGE_KEY } from "./sw/update-adoption";
+import {
+  activateWaitingServiceWorker,
+  BOOT_RECOVERY_STORAGE_KEY,
+  checkForServiceWorkerUpdate,
+  createRuntimeAssetWarmScheduler,
+  ensureArtServiceWorkerReady,
+  getServiceWorkerUpdateState,
+  getSwCachedData,
+  getSwReleaseInfo,
+  readPageReleaseId,
+  registerServiceWorkerEarly,
+
+  scheduleBootcampAssetWarmup,
+  shouldPreloadPopularityFromCache,
+  shouldWarmHomeAssets,
+  subscribeServiceWorkerUpdateState,
+  warmHashedRuntimeAsset,
+  warmHomeAssetCacheUrls,
+} from "./sw-client";
+import {
+  PWA_RELEASE_SCHEMA_VERSION,
+  PWA_STATIC_ASSET_CACHE_NAME,
+} from "./sw/protocol";
+import {
+  initPwaExperience,
+  placePwaExperienceInTopbar,
+  type PwaExperienceController,
+} from "./pwa-ux";
 import wasmUrl from "./pkg/ygo_psct_wasm_bg.wasm.zst?url";
 import {
   compileWasmWithFallback,
@@ -54,8 +101,9 @@ export interface MountOptions {
 export interface BackgroundPreloadOptions {
   /**
    * When true, stages speculative background fetches sequentially
-   * (`WASM` -> `cards-index.bin.zst` -> `popularity.bin`) so Home page screenshots
-   * aren't starved by multiple concurrent binary downloads on slow links.
+   * (`WASM` -> `cards-index.bin.zst` -> cached `popularity.bin`) so Home page
+   * screenshots aren't starved by multiple concurrent binary downloads on slow
+   * links. Uncached popularity rankings are deferred until browse/sort needs them.
    * Navigating into the app immediately promotes all remaining assets in parallel
    * at `"high"` priority while reusing any in-flight promises.
    */
@@ -79,6 +127,7 @@ export interface BootController {
 declare global {
   interface Window {
     __YGO_BOOT__?: BootController;
+    __YGO_PWA__?: PwaExperienceController;
     __YGO_APPLY_HOME_THEME_SLOT__?: (stem: string) => void;
     __YGO_APPLY_HOME_THEME_ALL__?: () => void;
   }
@@ -94,7 +143,6 @@ let popularityTelemetryPromise: Promise<PopularityLoadTelemetry> | null = null;
 let resolvedPopularityBytes: Uint8Array | null = null;
 let inflightMountPromise: Promise<void> | null = null;
 let appMounted = false;
-let artSwScheduled = false;
 let pendingOpenShortcutsOnMount = false;
 let pendingOpenBrowseQuery: string | null = null;
 let openingBrowseOnMount = false;
@@ -103,6 +151,237 @@ let loaderDismissedToHome = false;
 let homeImagesReadyPromise: Promise<void> = Promise.resolve();
 let wakeHomeSequentialImagePump: (() => void) | null = null;
 let stagedPreloadGeneration = 0;
+let homeThemeWarmInitialized = false;
+const pendingHomeThemeWarmUrls = new Set<string>();
+const warmedHomeThemeAssetUrls = new Set<string>();
+let homeThemeWarmTimerId: number | null = null;
+let homeThemeWarmInFlight: Promise<void> | null = null;
+let pwaTopbarObserverInstalled = false;
+
+function ensurePwaExperienceInTopbar(): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const slot =
+    document.querySelector('[data-pwa-topbar-slot="app"]') ??
+    document.querySelector('[data-pwa-topbar-slot="boot"]');
+  if (!slot) {
+    return;
+  }
+  const experience = document.getElementById("pwa-experience");
+  if (experience && experience.parentElement === slot) {
+    return;
+  }
+  placePwaExperienceInTopbar();
+}
+
+function installPwaTopbarPlacementObserver(): void {
+  if (
+    pwaTopbarObserverInstalled ||
+    typeof document === "undefined" ||
+    typeof MutationObserver !== "function"
+  ) {
+    return;
+  }
+  pwaTopbarObserverInstalled = true;
+  const observer = new MutationObserver(() => {
+    ensurePwaExperienceInTopbar();
+  });
+  if (document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  } else {
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => observer.observe(document.body, { childList: true, subtree: true }),
+      { once: true },
+    );
+  }
+}
+
+function subscribeServiceWorkerControllerChange(listener: () => void): void {
+  if (typeof navigator === "undefined") {
+    return;
+  }
+  const serviceWorker = navigator.serviceWorker;
+  if (!serviceWorker || typeof serviceWorker.addEventListener !== "function") {
+    return;
+  }
+  serviceWorker.addEventListener("controllerchange", listener);
+}
+
+const scheduleWasmRuntimeCacheWarm = createRuntimeAssetWarmScheduler({
+  warm: () => warmHashedRuntimeAsset(wasmUrl),
+  ensureReady: () => ensureArtServiceWorkerReady(),
+  subscribeControllerChange: subscribeServiceWorkerControllerChange,
+});
+
+/**
+ * After one online `/bootcamp` visit, lesson content (compiled into WASM) and
+ * the card index must be cached so every module/lesson deep link boots offline
+ * with zero network requests. Static SVGs/fonts/`/s10/` are warmed through the
+ * Service Worker; runtime data + WASM warming is scheduled here as well.
+ */
+function scheduleBootcampRuntimeDependencyWarm(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const pathname = window.location.pathname;
+  if (pathname !== "/bootcamp" && !pathname.startsWith("/bootcamp/")) {
+    return;
+  }
+  scheduleWasmRuntimeCacheWarm();
+  // Runtime data warming is requested by scheduleBootcampAssetWarmup only
+  // after the Bootcamp warming gate (online/Save-Data/2G/quota) passes.
+  void scheduleBootcampAssetWarmup();
+}
+
+function hasBootRecoveryMarker(): boolean {
+  try {
+    return window.sessionStorage.getItem(BOOT_RECOVERY_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setBootRecoveryMarker(): void {
+  try {
+    window.sessionStorage.setItem(BOOT_RECOVERY_STORAGE_KEY, "1");
+  } catch {
+    // Ignore private-mode storage failures.
+  }
+}
+
+function clearBootRecoveryMarker(): void {
+  try {
+    window.sessionStorage.removeItem(BOOT_RECOVERY_STORAGE_KEY);
+  } catch {
+    // Ignore private-mode storage failures.
+  }
+}
+
+
+/**
+ * Coordinated next-navigation update: if a new Service Worker is waiting while
+ * this page is still running an older release shell, activate it once and let
+ * the controllerchange reload move the tab onto the new shell.
+ */
+async function adoptWaitingServiceWorkerOnBoot(): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    let state = await getServiceWorkerUpdateState();
+    if (!state.waiting) {
+      await checkForServiceWorkerUpdate();
+      state = await getServiceWorkerUpdateState();
+    }
+    if (!state.waiting) {
+      return false;
+    }
+    const waitingRelease = state.waitingReleaseId;
+    if (!waitingRelease) {
+      return false;
+    }
+    const pageRelease = readPageReleaseId();
+    if (pageRelease && pageRelease === waitingRelease) {
+      return false;
+    }
+    if (hasAdoptedUpdateRelease(waitingRelease)) {
+      return false;
+    }
+    setAdoptedUpdateRelease(waitingRelease);
+    const activated = await activateWaitingServiceWorker();
+    if (!activated) {
+      clearAdoptedUpdateRelease();
+    }
+    return activated;
+  } catch {
+    return false;
+  }
+}
+
+let waitingAdoptionInFlight = false;
+
+function scheduleWaitingServiceWorkerAdoption(): void {
+  if (waitingAdoptionInFlight) {
+    return;
+  }
+  waitingAdoptionInFlight = true;
+  void adoptWaitingServiceWorkerOnBoot().finally(() => {
+    waitingAdoptionInFlight = false;
+  });
+}
+
+function installWaitingServiceWorkerAdoptionListeners(): void {
+  subscribeServiceWorkerUpdateState((state) => {
+    if (state.waiting) {
+      scheduleWaitingServiceWorkerAdoption();
+    }
+  });
+}
+
+const BOOT_RELOAD_PARAM = "__ygo_reload";
+
+function stripBootReloadParam(): void {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has(BOOT_RELOAD_PARAM)) {
+      return;
+    }
+    url.searchParams.delete(BOOT_RELOAD_PARAM);
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
+    );
+  } catch {
+    // Ignore malformed or restricted history URLs.
+  }
+}
+
+function buildCacheBustReloadUrl(): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set(BOOT_RELOAD_PARAM, String(Date.now()));
+  return url.href;
+}
+
+interface StaleRecoveryOptions {
+  force?: boolean;
+}
+
+async function recoverFromStaleServiceWorker(
+  options: StaleRecoveryOptions = {},
+): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return false;
+  }
+  if (!options.force && hasBootRecoveryMarker()) {
+    return false;
+  }
+  try {
+    let state = await getServiceWorkerUpdateState();
+    if (!state.updateAvailable) {
+      await checkForServiceWorkerUpdate();
+      state = await getServiceWorkerUpdateState();
+    }
+    if (state.updateAvailable) {
+      setBootRecoveryMarker();
+      const activated = await activateWaitingServiceWorker();
+      if (activated) {
+        return true;
+      }
+    }
+    // No waiting worker (or activation failed): retry a fresh cache-busting
+    // boot while retaining shell/WASM/static/data/artwork caches and the
+    // registration. Transient module-load failures must never purge valid
+    // cached bytes or unregister the Service Worker.
+    setBootRecoveryMarker();
+    window.location.replace(buildCacheBustReloadUrl());
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function loadWasmBindingsModule(): Promise<WasmBindingsModule> {
   if (!wasmBindingsPromise) {
@@ -201,6 +480,256 @@ function ensureHomeThemeApplied(): void {
   applyHomeThemeToDocument(document, chosen);
 }
 
+function markHomeThemeCached(slug: string | null): void {
+  const theme = findHomeThemeBySlug(slug);
+  if (!theme) {
+    return;
+  }
+  const releaseId = readPageReleaseId(document);
+  if (!releaseId) {
+    return;
+  }
+  try {
+    const cachedRelease = window.localStorage.getItem(
+      HOME_THEME_CACHE_RELEASE_STORAGE_KEY,
+    );
+    const raw = window.localStorage.getItem(HOME_THEME_CACHED_STORAGE_KEY);
+    const slugs =
+      cachedRelease === releaseId ? parseCachedHomeThemeSlugs(raw) : [];
+    if (!slugs.includes(theme.slug)) {
+      slugs.push(theme.slug);
+    }
+    window.localStorage.setItem(
+      HOME_THEME_CACHED_STORAGE_KEY,
+      formatCachedHomeThemeSlugs(slugs),
+    );
+    window.localStorage.setItem(
+      HOME_THEME_CACHE_RELEASE_STORAGE_KEY,
+      releaseId,
+    );
+  } catch {
+    // Ignore private-mode storage failures.
+  }
+}
+
+function collectHomeThemeWarmTargets(): string[] {
+  const homeLanding = document.getElementById("home-landing");
+  if (!homeLanding) {
+    return [];
+  }
+  return collectLoadedHomeImageUrls(
+    homeLanding.querySelectorAll<HTMLImageElement>("picture img"),
+    window.location.origin,
+  );
+}
+
+type HomeWarmConnectionHint = {
+  saveData?: boolean;
+  effectiveType?: string;
+};
+
+function homeThemeWarmAllowedNow(): boolean {
+  return shouldWarmHomeAssets({
+    online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
+    connection:
+      typeof navigator !== "undefined"
+        ? ((navigator as Navigator & { connection?: HomeWarmConnectionHint })
+            .connection ?? null)
+        : null,
+    estimate: null,
+  });
+}
+
+function queueHomeThemeAssetWarm(): void {
+  if (!document.getElementById("home-landing")) {
+    return;
+  }
+  if (!homeThemeWarmAllowedNow()) {
+    return;
+  }
+  for (const url of collectHomeThemeWarmTargets()) {
+    if (!warmedHomeThemeAssetUrls.has(url)) {
+      pendingHomeThemeWarmUrls.add(url);
+    }
+  }
+  if (pendingHomeThemeWarmUrls.size === 0 || homeThemeWarmTimerId !== null) {
+    return;
+  }
+  homeThemeWarmTimerId = window.setTimeout(() => {
+    homeThemeWarmTimerId = null;
+    void flushHomeThemeAssetWarm();
+  }, 250);
+}
+
+async function flushHomeThemeAssetWarm(): Promise<void> {
+  if (homeThemeWarmInFlight) {
+    return homeThemeWarmInFlight;
+  }
+  if (!homeThemeWarmAllowedNow()) {
+    return;
+  }
+  const urls = Array.from(pendingHomeThemeWarmUrls).filter(
+    (url) => !warmedHomeThemeAssetUrls.has(url),
+  );
+  for (const url of urls) {
+    pendingHomeThemeWarmUrls.delete(url);
+  }
+  if (urls.length === 0) {
+    return;
+  }
+  const attempt = warmHomeAssetCacheUrls(urls)
+    .then((result) => {
+      const confirmedUrls = new Set<string>();
+      if (result) {
+        for (const url of result.cachedUrls ?? []) {
+          if (typeof url === "string" && url) {
+            confirmedUrls.add(url);
+          }
+        }
+        for (const url of result.fetchedUrls ?? []) {
+          if (typeof url === "string" && url) {
+            confirmedUrls.add(url);
+          }
+        }
+      }
+      for (const url of confirmedUrls) {
+        warmedHomeThemeAssetUrls.add(url);
+        pendingHomeThemeWarmUrls.delete(url);
+      }
+      const allRequestedConfirmed = urls.every((url) =>
+        confirmedUrls.has(url),
+      );
+      if (allRequestedConfirmed) {
+        for (const url of urls) {
+          warmedHomeThemeAssetUrls.add(url);
+          pendingHomeThemeWarmUrls.delete(url);
+        }
+        const theme = findHomeThemeBySlug(
+          document.documentElement.dataset.homeTheme,
+        );
+        if (theme && isHomeThemeCached(theme, warmedHomeThemeAssetUrls)) {
+          markHomeThemeCached(theme.slug);
+        }
+      } else {
+        for (const url of urls) {
+          if (!confirmedUrls.has(url)) {
+            pendingHomeThemeWarmUrls.add(url);
+          }
+        }
+      }
+    })
+    .catch(() => {
+      for (const url of urls) {
+        pendingHomeThemeWarmUrls.add(url);
+      }
+    })
+    .finally(() => {
+      if (homeThemeWarmInFlight === attempt) {
+        homeThemeWarmInFlight = null;
+      }
+    });
+  homeThemeWarmInFlight = attempt;
+  return attempt;
+}
+
+function initHomeThemeAssetWarmup(): void {
+  if (homeThemeWarmInitialized) {
+    return;
+  }
+  const homeLanding = document.getElementById("home-landing");
+  if (!homeLanding) {
+    return;
+  }
+  homeThemeWarmInitialized = true;
+  subscribeServiceWorkerControllerChange(() => {
+    queueHomeThemeAssetWarm();
+  });
+  for (const img of homeLanding.querySelectorAll<HTMLImageElement>(
+    "picture img",
+  )) {
+    img.addEventListener("load", () => {
+      if (
+        img.complete &&
+        img.naturalWidth > 0 &&
+        navigator.serviceWorker?.controller
+      ) {
+        queueHomeThemeAssetWarm();
+      }
+    });
+  }
+  if (navigator.serviceWorker?.controller) {
+    queueHomeThemeAssetWarm();
+  }
+  void homeImagesReadyPromise.then(() => {
+    if (navigator.serviceWorker?.controller) {
+      queueHomeThemeAssetWarm();
+    }
+  });
+}
+
+/**
+ * When the page loads offline, ensure the selected Home theme's assets are
+ * actually present in Cache Storage; otherwise switch to another fully cached
+ * theme rather than leaving the Home gallery broken.
+ */
+async function ensureHomeThemeOfflineCacheFallback(): Promise<void> {
+  if (navigator.onLine !== false) {
+    return;
+  }
+  if (typeof caches === "undefined") {
+    return;
+  }
+  const current = findHomeThemeBySlug(document.documentElement.dataset.homeTheme);
+  if (!current) {
+    return;
+  }
+  const entries: HomeCachedAssetEntry[] = [];
+  try {
+    const cache = await caches.open(PWA_STATIC_ASSET_CACHE_NAME);
+    const keys = await cache.keys();
+    for (const key of keys) {
+      const parsed = parseHomeCachedAssetKey(key.url);
+      if (parsed) {
+        entries.push(parsed);
+      }
+    }
+  } catch {
+    return;
+  }
+  const releaseInfo = await getSwReleaseInfo().catch(() => null);
+  const context = {
+    revisions: releaseInfo?.homeImageRevisions ?? null,
+    schemaVersion:
+      releaseInfo?.releaseSchemaVersion ?? PWA_RELEASE_SCHEMA_VERSION,
+  };
+  if (isHomeThemeCached(current, entries, context)) {
+    return;
+  }
+  let preferred: string | null = null;
+  try {
+    preferred = window.sessionStorage.getItem(HOME_THEME_STORAGE_KEY);
+  } catch {
+    preferred = null;
+  }
+  const fallback = findCachedHomeTheme(
+    HOME_THEMES,
+    entries,
+    preferred,
+    context,
+  );
+  if (!fallback || fallback.slug === current.slug) {
+    return;
+  }
+  applyHomeThemeToDocument(document, fallback);
+  try {
+    window.sessionStorage.setItem(HOME_THEME_STORAGE_KEY, fallback.slug);
+    window.localStorage.setItem(HOME_THEME_STORAGE_KEY, fallback.slug);
+  } catch {
+    // Ignore private-mode storage failures.
+  }
+  wakeHomeSequentialImagePump?.();
+}
+
 function setStaticHomeElementsVisible(visible: boolean): void {
   const bootTopbar = document.getElementById("boot-topbar");
   const homeLanding = document.getElementById("home-landing");
@@ -245,8 +774,8 @@ function setLoaderVisualState(
     if (els.errorBox) {
       els.errorBox.hidden = false;
     }
-    if (els.errorMsg && errorMessage) {
-      els.errorMsg.textContent = errorMessage;
+    if (els.errorMsg) {
+      els.errorMsg.textContent = sanitizeBootErrorMessage(errorMessage);
     }
   } else {
     if (els.progressStage) {
@@ -326,6 +855,7 @@ function ensureWasmPreload(
       .then((mod) => {
         wasmProgress.done = true;
         renderCombinedLoaderProgress();
+        scheduleWasmRuntimeCacheWarm();
         return mod;
       })
       .catch((err) => {
@@ -359,7 +889,7 @@ function ensureIndexPreload(
         indexProgress.totalBytes = progress.totalBytes;
         indexProgress.done = progress.ratio >= 1;
         renderCombinedLoaderProgress(
-          progress.source === "idb-hit"
+          progress.source === "idb-hit" || progress.source === "cache-hit"
             ? "Loaded card database from cache…"
             : undefined,
         );
@@ -412,14 +942,28 @@ function ensurePopularityPreload(): Promise<PopularityLoadTelemetry> {
   return popularityTelemetryPromise;
 }
 
+function maybePreloadCachedPopularity(): void {
+  void getSwCachedData()
+    .then((status) => {
+      if (shouldPreloadPopularityFromCache(status)) {
+        void ensurePopularityPreload();
+      }
+    })
+    .catch(() => {
+      // Defer popularity.bin until browse/sort needs it when cache status is unknown.
+    });
+}
+
 /**
- * Starts downloading and pre-compiling the WASM module, `cards-index.bin.zst` (IDB first),
- * and `popularity.bin` in the background without blocking main-thread TBT.
+ * Starts downloading and pre-compiling the WASM module and `cards-index.bin.zst`
+ * through the release-aware Service Worker cache, and loads `popularity.bin` only
+ * when Cache Storage already has it. Uncached popularity is deferred until
+ * browse/sort needs it, reducing boot network traffic.
  *
  * When `options.staged` is true (Home background warmup), downloads stage cleanly
- * one binary at a time (`WASM` -> `cards-index.bin.zst` -> `popularity.bin`) so
- * Home screenshots stay crisp while WASM still warms pre-emptively. Calling again
- * with `staged: false` (e.g., on navigation) immediately starts any remaining
+ * one binary at a time (`WASM` -> `cards-index.bin.zst` -> cached `popularity.bin`)
+ * so Home screenshots stay crisp while WASM still warms pre-emptively. Calling
+ * again with `staged: false` (e.g., on navigation) immediately starts any remaining
  * assets in parallel while reusing in-flight promises.
  */
 export function startBackgroundPreload(
@@ -446,7 +990,7 @@ export function startBackgroundPreload(
             if (stagedPreloadGeneration !== generation) {
               return;
             }
-            void ensurePopularityPreload();
+            maybePreloadCachedPopularity();
           })
           .catch(() => {});
       })
@@ -455,7 +999,7 @@ export function startBackgroundPreload(
   }
 
   void ensureIndexPreload(priority, forceRefresh);
-  void ensurePopularityPreload();
+  maybePreloadCachedPopularity();
 }
 
 function nextAnimationFrame(): Promise<void> {
@@ -474,15 +1018,6 @@ function nextAnimationFrame(): Promise<void> {
   });
 }
 
-function scheduleArtServiceWorkerOnce(storageCache: StorageCacheModule): void {
-  if (artSwScheduled) {
-    return;
-  }
-  artSwScheduled = true;
-  storageCache.scheduleIdleTask(() => {
-    void storageCache.ensureArtServiceWorkerReady();
-  }, 1500);
-}
 
 /**
  * On static HTML-first Home (`/`), waits until `window` `"load"`, initial paint,
@@ -702,6 +1237,16 @@ export function mountAppWithPreloadedIndex(
       console.error(
         `[YGOCardCompiler] cards-index.bin snapshot version mismatch: WASM expects v${wasmSnapshotVersion}, JS expects v${EXPECTED_INDEX_SNAPSHOT_VERSION}. Rebuild WASM via \`bun run build:wasm\`.`,
       );
+      if (indexRes.source !== "network-stored" && !forceRefresh) {
+        try {
+          indexRes = await loadIndexBinWithCache({
+            forceRefresh: true,
+            priority: "high",
+          });
+        } catch {
+          // Keep the validated cached index if refresh is unavailable offline.
+        }
+      }
     }
 
     if (pendingOpenShortcutsOnMount && !loaderDismissedToHome) {
@@ -717,7 +1262,7 @@ export function mountAppWithPreloadedIndex(
     try {
       mount_dioxus_app(indexRes.bytes, resolvedPopularityBytes ?? undefined);
     } catch (decodeErr) {
-      if (indexRes.source === "idb-hit" && !forceRefresh) {
+      if (!forceRefresh) {
         console.warn(
           "[YGOCardCompiler] Cached cards-index.bin failed to decode; refreshing from network.",
           decodeErr,
@@ -744,12 +1289,21 @@ export function mountAppWithPreloadedIndex(
     loaderDismissedToHome = false;
 
     appMounted = true;
+    clearBootRecoveryMarker();
+    clearAdoptedUpdateRelease();
+    try {
+      window.sessionStorage.removeItem("ygo:pwa-module-recovery");
+    } catch {
+      // Ignore private-mode storage failures.
+    }
     document.documentElement.dataset.appMounted = "true";
+    placePwaExperienceInTopbar();
     const bootTopbar = document.getElementById("boot-topbar");
     if (bootTopbar) {
       bootTopbar.hidden = true;
       bootTopbar.remove();
     }
+    ensurePwaExperienceInTopbar();
     const mountedOnHome = isHomePath(window.location.pathname);
     const showHomeLanding = mountedOnHome && !openingBrowseOnMount;
     document.documentElement.dataset.route = showHomeLanding ? "home" : "app";
@@ -767,21 +1321,17 @@ export function mountAppWithPreloadedIndex(
         openBtn.click();
       }
     }
-    scheduleArtServiceWorkerOnce(storageCache);
   };
 
   const promise = runMount()
     .catch((err: unknown) => {
-      const msg =
-        err instanceof Error && err.message
-          ? err.message
-          : "Please check your connection and try again.";
       console.error("[YGOCardCompiler] Boot failed:", err);
       if (loaderDismissedToHome && isHomePath(window.location.pathname)) {
         loaderDismissedToHome = false;
         return;
       }
-      setLoaderVisualState("error", msg);
+      setLoaderVisualState("error", BOOT_ERROR_USER_MESSAGE);
+      void recoverFromStaleServiceWorker();
     })
     .finally(() => {
       if (inflightMountPromise === promise) {
@@ -879,6 +1429,8 @@ export function navigateFromStaticHome(href: string): void {
   if (!cameFromStaticHome) {
     setStaticHomeElementsVisible(false);
   }
+  void scheduleBootcampAssetWarmup();
+  scheduleBootcampRuntimeDependencyWarm();
   void mountAppWithPreloadedIndex();
 }
 
@@ -1025,6 +1577,8 @@ function wireBootTopbarAndHomeLinks(): void {
     } else {
       pendingOpenBrowseQuery = initialBrowseQuery;
       setStaticHomeElementsVisible(false);
+      void scheduleBootcampAssetWarmup();
+      scheduleBootcampRuntimeDependencyWarm();
       void mountAppWithPreloadedIndex();
     }
   });
@@ -1223,9 +1777,11 @@ function isUnactivatedHomeImageSrc(src: string | null): boolean {
   return !src || src.startsWith("data:image/svg+xml");
 }
 
+type HomeShotImageState = "loading" | "loaded" | "fallback";
+
 function setHomeShotImageState(
   img: HTMLImageElement,
-  state: "loading" | "loaded",
+  state: HomeShotImageState,
 ): void {
   const fade = img.closest(".home-shot-fade");
   if (fade) {
@@ -1271,7 +1827,7 @@ function awaitHomeImageNetworkReady(
 
   return new Promise<void>((resolve) => {
     let settled = false;
-    const finish = (shouldDecode: boolean) => {
+    const finish = (mode: "decode" | "loaded" | "fallback") => {
       if (settled) {
         return;
       }
@@ -1279,10 +1835,10 @@ function awaitHomeImageNetworkReady(
       window.clearTimeout(timer);
       img.removeEventListener("load", onLoad);
       img.removeEventListener("error", onError);
-      if (shouldDecode) {
+      if (mode === "decode") {
         decodeAndRevealHomeImage(img);
       } else {
-        setHomeShotImageState(img, "loaded");
+        setHomeShotImageState(img, mode);
       }
       resolve();
     };
@@ -1291,7 +1847,7 @@ function awaitHomeImageNetworkReady(
       if (isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
         return;
       }
-      finish(true);
+      finish("decode");
     };
 
     const onError = () => {
@@ -1302,11 +1858,11 @@ function awaitHomeImageNetworkReady(
         allowEmptyCurrentSrc: true,
       });
       if (!recovered) {
-        finish(false);
+        finish("fallback");
       }
     };
 
-    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    const timer = window.setTimeout(() => finish("loaded"), timeoutMs);
     img.addEventListener("load", onLoad);
     img.addEventListener("error", onError);
 
@@ -1394,13 +1950,25 @@ function initHomePictureFallbacks(): void {
       if (isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
         return;
       }
-      fallbackPictureAvifToWebp(img, { allowEmptyCurrentSrc: true });
+      const recovered = fallbackPictureAvifToWebp(img, {
+        allowEmptyCurrentSrc: true,
+      });
+      if (!recovered) {
+        setHomeShotImageState(img, "fallback");
+      }
     });
     if (img.complete && img.naturalWidth === 0) {
       if (!isUnactivatedHomeImageSrc(img.getAttribute("src"))) {
-        fallbackPictureAvifToWebp(img, {
-          allowEmptyCurrentSrc: img.loading !== "lazy",
+        const canRecoverEagerly = img.loading !== "lazy";
+        const recovered = fallbackPictureAvifToWebp(img, {
+          allowEmptyCurrentSrc: canRecoverEagerly,
         });
+        if (
+          !recovered &&
+          (canRecoverEagerly || img.dataset.webpFallbackTried === "true")
+        ) {
+          setHomeShotImageState(img, "fallback");
+        }
       }
     }
   }
@@ -1581,7 +2149,13 @@ function wireLoaderControls(): void {
   const { root, retryBtn, homeLink } = getLoaderElements();
   if (retryBtn) {
     retryBtn.addEventListener("click", () => {
-      void mountAppWithPreloadedIndex({ forceRefresh: true });
+      void recoverFromStaleServiceWorker({ force: true }).then(
+        (recovering) => {
+          if (!recovering) {
+            void mountAppWithPreloadedIndex({ forceRefresh: true });
+          }
+        },
+      );
     });
   }
   if (homeLink) {
@@ -1609,12 +2183,27 @@ function wireLoaderControls(): void {
 
 function bootstrapApp(): void {
   try {
+    stripBootReloadParam();
+    installWaitingServiceWorkerAdoptionListeners();
+    window.__YGO_PWA__ = initPwaExperience();
+    placePwaExperienceInTopbar();
+    installPwaTopbarPlacementObserver();
+    void registerServiceWorkerEarly().then(() => {
+      scheduleWaitingServiceWorkerAdoption();
+      if (document.getElementById("home-landing")) {
+        queueHomeThemeAssetWarm();
+      }
+    });
+    void scheduleBootcampAssetWarmup();
+    scheduleBootcampRuntimeDependencyWarm();
     wireLoaderControls();
     wireBootTopbarAndHomeLinks();
     if (document.documentElement.dataset.homeTheme) {
       ensureHomeThemeApplied();
     }
     initHomePictureFallbacks();
+    initHomeThemeAssetWarmup();
+    void ensureHomeThemeOfflineCacheFallback();
     initHomeScrollReveals();
     initHomeScrollParallax();
 
@@ -1651,6 +2240,7 @@ function bootstrapApp(): void {
     if (bootMode === "home" && hasStaticHomeLanding) {
       setStaticHomeElementsVisible(true);
       setLoaderVisualState("hidden");
+      clearAdoptedUpdateRelease();
       schedulePostLoadBackgroundPreload();
       return;
     }
@@ -1658,12 +2248,8 @@ function bootstrapApp(): void {
     setStaticHomeElementsVisible(false);
     void mountAppWithPreloadedIndex();
   } catch (err: unknown) {
-    const msg =
-      err instanceof Error && err.message
-        ? err.message
-        : "Failed to initialize application.";
     console.error("[YGOCardCompiler] Bootstrap failed:", err);
-    setLoaderVisualState("error", msg);
+    setLoaderVisualState("error", BOOT_ERROR_USER_MESSAGE);
   }
 }
 

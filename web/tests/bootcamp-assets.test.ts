@@ -1176,8 +1176,18 @@ describe("Bootcamp full-width 2400px viewport parity regression guard", () => {
     assert.match(stylesCss, /@keyframes\s+ndiag-dash-flow/);
     assert.match(
       stylesCss,
+      /\.ndiag-flow-anim\s*\{[^}]*animation-play-state:\s*paused/,
+      "Animated diagram SVG strokes must pause at rest",
+    );
+    assert.match(
+      stylesCss,
+      /\.duel-board-motion-active\s+\.ndiag-flow-anim[\s\S]*?animation-play-state:\s*running/,
+      "Animated diagram SVG strokes must resume during active playback",
+    );
+    assert.doesNotMatch(
+      stylesCss,
       /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{\s*\.ndiag-flow-anim/,
-      "Animated diagram SVG strokes must be guarded by prefers-reduced-motion: reduce",
+      "Reduced motion must keep active-playback diagram strokes live while resting pause prevents motion at rest",
     );
     assert.match(
       stylesCss,

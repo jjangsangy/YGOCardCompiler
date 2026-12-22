@@ -318,7 +318,6 @@ mod tests {
         let active_step_range = use_signal(|| (0usize, 0usize));
         let active_effect_span = use_signal(|| None::<Span>);
         let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-        let is_playing = use_signal(|| false);
         let doc = compile_card(&props.card, Some(&props.index));
         let gist = Rc::new(extract_card_gist(&props.card, &doc, &[]));
         let steps: Rc<[VisualStep]> = Rc::from(&[][..]);
@@ -334,7 +333,6 @@ mod tests {
                 active_step_range,
                 active_effect_span,
                 active_query,
-                is_playing,
                 search_query: String::new(),
             }
         }

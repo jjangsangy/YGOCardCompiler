@@ -33,6 +33,204 @@ use ygo_psct_core::visualizer::{
 
 pub use ygo_psct_core::visualizer::is_xyz_material_active;
 
+thread_local! {
+    /// Whether Duel Board SMIL VFX are currently mounted and visible. Board playthrough
+    /// animations are intentionally always active on visible boards (including while
+    /// step progression is paused/idle); only hiding/unmounting the board stops them.
+    static SMIL_KINETIC_MOTION_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(crate) fn smil_motion_active() -> bool {
+    SMIL_KINETIC_MOTION_ACTIVE.with(std::cell::Cell::get)
+}
+
+pub(crate) struct SmilMotionGuard {
+    previous: bool,
+}
+
+impl SmilMotionGuard {
+    pub(crate) fn new(active: bool) -> Self {
+        let previous = SMIL_KINETIC_MOTION_ACTIVE.with(|cell| cell.replace(active));
+        Self { previous }
+    }
+}
+
+impl Drop for SmilMotionGuard {
+    fn drop(&mut self) {
+        SMIL_KINETIC_MOTION_ACTIVE.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// SMIL `repeatCount` for board VFX: indefinite on visible boards; static only when hidden.
+pub(crate) fn smil_repeat_count() -> &'static str {
+    if smil_motion_active() {
+        "indefinite"
+    } else {
+        "1"
+    }
+}
+
+/// SMIL `begin` for board VFX: negative start past the longest animation freezes hidden VFX
+/// at their static final keyframe via `fill="freeze"` instead of looping.
+pub(crate) fn smil_begin(base: impl Into<String>) -> String {
+    if smil_motion_active() {
+        base.into()
+    } else {
+        "-10s".to_string()
+    }
+}
+
+/// Signals to the mounted board playback effect that a user selection (effect, step, filter,
+/// or passive branch) changed while playback may be running, so the loop re-resolves stops
+/// for the newly selected scope without pausing playback.
+pub(crate) fn bump_selection_version(selection_version: Option<Signal<u32>>) {
+    if let Some(mut version) = selection_version {
+        let next = version.peek().wrapping_add(1);
+        version.set(next);
+    }
+}
+
+/// Every SVG SMIL timing element that must be explicitly re-armed with
+/// `beginElement()` after the DOM commits an active playback state or step change,
+/// and explicitly ended with `endElement()` when the board returns to rest.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const ACTIVE_BOARD_SMIL_RESTART_SELECTOR: &str =
+    "animate, animateMotion, animateTransform, set";
+
+/// Board SVGs that are no longer in the active-motion state and therefore must
+/// release any still-running SMIL timeline left over from playback.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const RESTING_BOARD_SVG_SELECTOR: &str =
+    "svg#duel-board-svg:not(.duel-board-motion-active)";
+
+/// What the Duel Board must do to SMIL timelines for a given playback/DOM state.
+/// Pure transition helper so resting-stop behavior is unit-testable on native targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoardSmilAction {
+    None,
+    Restart,
+    Stop,
+}
+
+pub(crate) fn resolve_board_smil_action(
+    motion_active: bool,
+    was_motion_active: bool,
+) -> BoardSmilAction {
+    if motion_active {
+        BoardSmilAction::Restart
+    } else if was_motion_active {
+        BoardSmilAction::Stop
+    } else {
+        BoardSmilAction::None
+    }
+}
+
+/// Restarts SMIL timelines on actively-playing boards after playback/step DOM
+/// commits. Chromium does not reliably start already-mounted SMIL nodes when
+/// attributes change from resting timing (`begin="-10s"`, `repeatCount="1"`) to
+/// active timing, so invoking `beginElement()` ensures movement, rotation, and
+/// opacity VFX actually animate during playback while resting boards (which
+/// never carry `.duel-board-motion-active`) remain static.
+#[cfg(target_arch = "wasm32")]
+fn schedule_active_board_smil_restart() {
+    spawn(async move {
+        crate::bridge::sleep_ms(0).await;
+        restart_active_board_smil_animations();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_active_board_smil_restart() {}
+
+/// Terminates SMIL timelines once the board stops playing or becomes hidden.
+/// Chromium keeps an already-started SMIL interval alive even after its `begin` /
+/// `repeatCount` attributes flip back to resting values, so explicitly calling
+/// `endElement()` is required to freeze the board at zero residual motion.
+#[cfg(target_arch = "wasm32")]
+fn schedule_resting_board_smil_stop() {
+    spawn(async move {
+        crate::bridge::sleep_ms(0).await;
+        stop_resting_board_smil_animations();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_resting_board_smil_stop() {}
+
+#[cfg(target_arch = "wasm32")]
+fn stop_resting_board_smil_animations() {
+    use wasm_bindgen::JsCast;
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(boards) = doc.query_selector_all(RESTING_BOARD_SVG_SELECTOR) else {
+        return;
+    };
+    for index in 0..boards.length() {
+        let Some(board) = boards
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+        else {
+            continue;
+        };
+        let Ok(smil_nodes) = board.query_selector_all(ACTIVE_BOARD_SMIL_RESTART_SELECTOR) else {
+            continue;
+        };
+        for smil_index in 0..smil_nodes.length() {
+            let Some(node) = smil_nodes
+                .item(smil_index)
+                .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+            else {
+                continue;
+            };
+            let end_element =
+                js_sys::Reflect::get(&node, &wasm_bindgen::JsValue::from_str("endElement"))
+                    .ok()
+                    .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+            if let Some(func) = end_element {
+                let _ = func.call0(&node);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restart_active_board_smil_animations() {
+    use wasm_bindgen::JsCast;
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(boards) = doc.query_selector_all("svg.duel-board-motion-active") else {
+        return;
+    };
+    for index in 0..boards.length() {
+        let Some(board) = boards
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+        else {
+            continue;
+        };
+        let Ok(smil_nodes) = board.query_selector_all(ACTIVE_BOARD_SMIL_RESTART_SELECTOR) else {
+            continue;
+        };
+        for smil_index in 0..smil_nodes.length() {
+            let Some(node) = smil_nodes
+                .item(smil_index)
+                .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+            else {
+                continue;
+            };
+            let begin_element =
+                js_sys::Reflect::get(&node, &wasm_bindgen::JsValue::from_str("beginElement"))
+                    .ok()
+                    .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+            if let Some(func) = begin_element {
+                let _ = func.call0(&node);
+            }
+        }
+    }
+}
+
 pub const PLAYMAT_WIDTH: i32 = 720;
 pub const PLAYMAT_HEIGHT: i32 = 680;
 pub const PLAYMAT_CENTER_X: i32 = 360;
@@ -8890,6 +9088,16 @@ pub(crate) enum PlaythroughStop {
     },
 }
 
+/// Continuous playthrough playback cycles through the active effect's stops forever
+/// while the board is playing. Returns the next stop index (wrapping back to 0) or
+/// `None` when there are no stops to play.
+pub(crate) fn next_looping_stop_index(current_index: usize, stop_count: usize) -> Option<usize> {
+    if stop_count == 0 || current_index >= stop_count {
+        return None;
+    }
+    Some((current_index + 1) % stop_count)
+}
+
 /// A single actionable (step-bearing) effect tab derived strictly from structured `CardGist.recipes`
 /// and clamped to valid `visual_steps` indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9570,14 +9778,20 @@ fn apply_effect_accordion_selection(
     tab_span: Span,
     tab_start: usize,
     tab_count: usize,
-    mut is_playing: Signal<bool>,
     mut active_effect_span: Option<Signal<Option<Span>>>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
     active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
 ) {
-    is_playing.set(false);
+    let before = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        *active_passive_bullet.peek(),
+    );
     if let Some(ref mut esig) = active_effect_span {
         esig.set(Some(tab_span));
     }
@@ -9597,6 +9811,16 @@ fn apply_effect_accordion_selection(
         active_step_idx,
         active_step_range,
     );
+    let after = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        *active_passive_bullet.peek(),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
 }
 
 /// Step direction for Board Playthrough `←` / `◀ Prev` and `→` / `Next ▶` controls.
@@ -9904,18 +10128,18 @@ pub(crate) fn resolve_cross_effect_step_target(
 /// Executes a cross-effect `◀ Prev` / `Next ▶` navigation step against live Dioxus signals
 /// (reading via `.peek()` so rapid key repeats never observe stale render-time captures).
 #[allow(clippy::too_many_arguments)]
-fn apply_cross_effect_step_navigation(
+pub(crate) fn apply_cross_effect_step_navigation(
     visual_steps: &[VisualStep],
     actionable_tabs: &[ActionableEffectTab],
     modal_groups: &[ModalBranchGroup],
     card_id: u32,
     dir: StepNavDirection,
-    mut is_playing: Signal<bool>,
     mut active_effect_span: Option<Signal<Option<Span>>>,
     mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
     mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
     mut active_step_idx: Signal<Option<usize>>,
     mut active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
 ) -> bool {
     let total_steps = visual_steps.len();
     let cur_span = active_effect_span.and_then(|s| *s.peek());
@@ -9972,7 +10196,13 @@ fn apply_cross_effect_step_navigation(
         return false;
     };
 
-    is_playing.set(false);
+    let before = (
+        active_effect_span.and_then(|s| *s.peek()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_passive_bullet.peek(),
+    );
     active_passive_bullet.set(target.passive_bullet.map(|(sp, bi)| (card_id, sp, bi)));
     if let Some(ref mut esig) = active_effect_span {
         if target.effect_span.is_some() {
@@ -9992,6 +10222,16 @@ fn apply_cross_effect_step_navigation(
     } else {
         active_step_idx.set(None);
         active_step_range.set((0, 0));
+    }
+    let after = (
+        active_effect_span.and_then(|s| *s.peek()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_passive_bullet.peek(),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
     }
     true
 }
@@ -10291,12 +10531,12 @@ fn render_visual_step_card(
     visible_indices_rc: &Rc<[usize]>,
     needs_playback_filter: bool,
     active_tab_span: Option<Span>,
-    mut is_playing: Signal<bool>,
     active_effect_span: Option<Signal<Option<Span>>>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
-    mut active_step_idx: Signal<Option<usize>>,
-    mut active_step_range: Signal<(usize, usize)>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
 ) -> Element {
     let step = &visual_steps[idx];
     let is_active = range_end > range_start && idx >= range_start && idx < range_end;
@@ -10329,8 +10569,8 @@ fn render_visual_step_card(
     let conj_badge = step_conjunction_badge(step.conjunction, step.phase_timing.delayed_execution);
     let card_frame = find_containing_visible_frame(visible_frames, idx).unwrap_or((idx, 1));
     let indices_card = Rc::clone(visible_indices_rc);
-    let mut eff_sig = active_effect_span;
-    let mut filter_sig = branch_step_filter;
+    let eff_sig = active_effect_span;
+    let filter_sig = branch_step_filter;
     let branch_entry_attr = branch_entry_idx.is_some().then_some("true");
     let branch_idx_attr = branch_entry_idx.map(|b| b.to_string());
     let card_name_owned = if card_index.is_some() && !step.subject_label.is_empty() {
@@ -10350,22 +10590,18 @@ fn render_visual_step_card(
             "data-branch-entry": branch_entry_attr,
             "data-branch-idx": branch_idx_attr,
             onclick: move |_| {
-                is_playing.set(false);
-                active_passive_bullet.set(None);
-                if let Some(ref mut esig) = eff_sig {
-                    if active_tab_span.is_some() {
-                        esig.set(active_tab_span);
-                    }
-                }
-                if let Some(ref mut fsig) = filter_sig {
-                    fsig.set(if needs_playback_filter {
-                        Some(Rc::clone(&indices_card))
-                    } else {
-                        None
-                    });
-                }
-                active_step_idx.set(Some(card_frame.0));
-                active_step_range.set(card_frame);
+                apply_step_card_selection(
+                    card_frame,
+                    active_tab_span,
+                    needs_playback_filter,
+                    &indices_card,
+                    eff_sig,
+                    filter_sig,
+                    active_passive_bullet,
+                    active_step_idx,
+                    active_step_range,
+                    selection_version,
+                );
             },
             div { class: "step-card-main",
                 div { class: "step-card-top",
@@ -10404,6 +10640,155 @@ fn render_visual_step_card(
     }
 }
 
+/// Toggles explicit step-progression playback for the Play/Pause control. Always flips
+/// `is_playing` so Pause stops step advancement and Play resumes it even for passive/zero-stop
+/// scopes; board CSS/SMIL animations remain active regardless of paused/playing state. When
+/// resuming with resumable stops it also re-pins the active effect/filter and restarts at the
+/// first stop. Never disables itself when `stops` is empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn toggle_board_playback(
+    mut is_playing: Signal<bool>,
+    stops: &[PlaythroughStop],
+    card_id: u32,
+    active_tab_span: Option<Span>,
+    needs_playback_filter: bool,
+    visible_indices: &[usize],
+    active_effect_span: Option<Signal<Option<Span>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+) {
+    let next_play = !is_playing();
+    if next_play {
+        if let Some(mut esig) = active_effect_span {
+            if active_tab_span.is_some() {
+                esig.set(active_tab_span);
+            }
+        }
+        if let Some(mut fsig) = branch_step_filter {
+            fsig.set(if needs_playback_filter && !visible_indices.is_empty() {
+                Some(Rc::from(visible_indices))
+            } else {
+                None
+            });
+        }
+        if let Some(first_stop) = stops.first() {
+            apply_playthrough_stop_to_signals(
+                *first_stop,
+                card_id,
+                active_passive_bullet,
+                active_step_idx,
+                active_step_range,
+            );
+        }
+    }
+    is_playing.set(next_play);
+}
+
+/// Applies a step-card click inside the Duel Board step panel. Selection only updates the active
+/// effect/frame/passive signals (never `is_playing`); `selection_version` bumps only when the
+/// selection actually changes so the playback loop re-resolves stops for the new scope.
+#[allow(clippy::too_many_arguments)]
+fn apply_step_card_selection(
+    card_frame: (usize, usize),
+    active_tab_span: Option<Span>,
+    needs_playback_filter: bool,
+    indices: &Rc<[usize]>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
+) {
+    let before = (
+        active_effect_span.and_then(|s| *s.peek()),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        *active_passive_bullet.peek(),
+    );
+    active_passive_bullet.set(None);
+    if let Some(mut esig) = active_effect_span {
+        if active_tab_span.is_some() {
+            esig.set(active_tab_span);
+        }
+    }
+    if let Some(mut fsig) = branch_step_filter {
+        fsig.set(if needs_playback_filter {
+            Some(Rc::clone(indices))
+        } else {
+            None
+        });
+    }
+    active_step_idx.set(Some(card_frame.0));
+    active_step_range.set(card_frame);
+    let after = (
+        active_effect_span.and_then(|s| *s.peek()),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        *active_passive_bullet.peek(),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
+}
+
+/// Applies a passive modal branch click inside the Duel Board step panel. Selection only updates
+/// the active effect/filter/passive signals (never `is_playing`); `selection_version` bumps only
+/// when the selection actually changes.
+#[allow(clippy::too_many_arguments)]
+fn apply_passive_branch_selection(
+    target_span: Option<Span>,
+    bullet_idx: Option<usize>,
+    card_id: u32,
+    indices: &Rc<[usize]>,
+    needs_playback_filter: bool,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
+) {
+    let before = (
+        active_effect_span.and_then(|s| *s.peek()),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        *active_passive_bullet.peek(),
+    );
+    if let Some(mut esig) = active_effect_span {
+        if target_span.is_some() {
+            esig.set(target_span);
+        }
+    }
+    if let Some(mut fsig) = branch_step_filter {
+        fsig.set(if needs_playback_filter && !indices.is_empty() {
+            Some(Rc::clone(indices))
+        } else {
+            None
+        });
+    }
+    if let (Some(sp), Some(bi)) = (target_span, bullet_idx) {
+        active_passive_bullet.set(Some((card_id, sp, bi)));
+    }
+    active_step_idx.set(None);
+    active_step_range.set((0, 0));
+    let after = (
+        active_effect_span.and_then(|s| *s.peek()),
+        branch_step_filter.and_then(|s| s.peek().clone()),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        *active_passive_bullet.peek(),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_passive_modal_branch_card(
     b_idx: usize,
@@ -10417,12 +10802,12 @@ fn render_passive_modal_branch_card(
     card_id: u32,
     visible_indices_rc: &Rc<[usize]>,
     needs_playback_filter: bool,
-    mut is_playing: Signal<bool>,
     active_effect_span: Option<Signal<Option<Span>>>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
-    mut active_step_idx: Signal<Option<usize>>,
-    mut active_step_range: Signal<(usize, usize)>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    selection_version: Option<Signal<u32>>,
 ) -> Element {
     let primary = bullet_auras.first();
     let badge_class = primary.map_or("step-badge-cond", |a| a.badge_class);
@@ -10445,34 +10830,10 @@ fn render_passive_modal_branch_card(
     let target_span = block_span.or(active_tab_span);
     let indices_click = Rc::clone(visible_indices_rc);
     let indices_key = Rc::clone(visible_indices_rc);
-    let mut eff_sig_click = active_effect_span;
-    let mut eff_sig_key = active_effect_span;
-    let mut filter_sig_click = branch_step_filter;
-    let mut filter_sig_key = branch_step_filter;
-
-    let mut select_passive =
-        move |indices: &Rc<[usize]>,
-              eff_sig: &mut Option<Signal<Option<Span>>>,
-              filter_sig: &mut Option<Signal<Option<Rc<[usize]>>>>| {
-            is_playing.set(false);
-            if let Some(ref mut esig) = eff_sig {
-                if target_span.is_some() {
-                    esig.set(target_span);
-                }
-            }
-            if let Some(ref mut fsig) = filter_sig {
-                fsig.set(if needs_playback_filter && !indices.is_empty() {
-                    Some(Rc::clone(indices))
-                } else {
-                    None
-                });
-            }
-            if let (Some(sp), Some(bi)) = (target_span, bullet_idx) {
-                active_passive_bullet.set(Some((card_id, sp, bi)));
-            }
-            active_step_idx.set(None);
-            active_step_range.set((0, 0));
-        };
+    let eff_sig_click = active_effect_span;
+    let eff_sig_key = active_effect_span;
+    let filter_sig_click = branch_step_filter;
+    let filter_sig_key = branch_step_filter;
 
     rsx! {
         div {
@@ -10487,12 +10848,36 @@ fn render_passive_modal_branch_card(
             "data-bullet-idx": bullet_idx_attr,
             "data-step-seq": seq_attr,
             onclick: move |_| {
-                select_passive(&indices_click, &mut eff_sig_click, &mut filter_sig_click);
+                apply_passive_branch_selection(
+                    target_span,
+                    bullet_idx,
+                    card_id,
+                    &indices_click,
+                    needs_playback_filter,
+                    eff_sig_click,
+                    filter_sig_click,
+                    active_passive_bullet,
+                    active_step_idx,
+                    active_step_range,
+                    selection_version,
+                );
             },
             onkeydown: move |evt: Event<KeyboardData>| {
                 if is_step_activation_key(&evt) {
                     evt.prevent_default();
-                    select_passive(&indices_key, &mut eff_sig_key, &mut filter_sig_key);
+                    apply_passive_branch_selection(
+                        target_span,
+                        bullet_idx,
+                        card_id,
+                        &indices_key,
+                        needs_playback_filter,
+                        eff_sig_key,
+                        filter_sig_key,
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                        selection_version,
+                    );
                 }
             },
             div { class: "step-card-main",
@@ -10537,6 +10922,7 @@ pub fn DuelBoardView(
     active_step_range: Signal<(usize, usize)>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] selection_version: Option<Signal<u32>>,
     #[props(default = true)] is_visible: bool,
     #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
     #[props(default)] card_id: u32,
@@ -10644,6 +11030,29 @@ pub fn DuelBoardView(
             if !current_matches {
                 fsig.set(next_filter.map(Rc::from));
             }
+        }
+    }));
+
+    // Re-arm active SMIL timelines whenever the visible board advances to a new step/scope,
+    // and explicitly end them only when the board hides/unmounts. Pausing step progression
+    // never stops board animations: animations remain live while paused/idle.
+    let smil_step_idx_sig = active_step_idx;
+    let smil_step_range_sig = active_step_range;
+    let smil_passive_sig = user_passive_bullet;
+    let smil_effect_span_sig = active_effect_span;
+    let smil_was_motion_active = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+    use_effect(use_reactive!(|(card_id, is_visible)| {
+        let _ = card_id;
+        let _ = smil_step_idx_sig();
+        let _ = smil_step_range_sig();
+        let _ = smil_passive_sig();
+        let _ = smil_effect_span_sig.and_then(|s| s());
+        let motion_active = is_visible;
+        let was_motion_active = smil_was_motion_active.replace(motion_active);
+        match resolve_board_smil_action(motion_active, was_motion_active) {
+            BoardSmilAction::Restart => schedule_active_board_smil_restart(),
+            BoardSmilAction::Stop => schedule_resting_board_smil_stop(),
+            BoardSmilAction::None => {}
         }
     }));
 
@@ -10941,6 +11350,12 @@ pub fn DuelBoardView(
     let needs_playback_filter = show_effect_accordion;
     let has_navigable_steps = has_any_navigable_board_step(&actionable_tabs, &scope);
 
+    // Board/playthrough visual animations are always active on visible boards,
+    // including while paused/idle and under reduced-motion preferences. `is_playing`
+    // controls only step progression (the autoplay loop), never CSS/SMIL motion.
+    let duel_motion_active = is_visible;
+    let _smil_motion_guard = SmilMotionGuard::new(duel_motion_active);
+
     let mut active_steps_body: Option<Element> = Some(rsx! {
         if show_docked_aura_bar {
             div {
@@ -11038,12 +11453,12 @@ pub fn DuelBoardView(
                                 &visible_indices_rc,
                                 needs_playback_filter,
                                 active_tab_span,
-                                is_playing,
                                 active_effect_span,
                                 branch_step_filter,
                                 user_passive_bullet,
                                 active_step_idx,
                                 active_step_range,
+                                selection_version,
                             )}
                         }
 
@@ -11129,12 +11544,12 @@ pub fn DuelBoardView(
                                                             card_id,
                                                             &visible_indices_rc,
                                                             needs_playback_filter,
-                                                            is_playing,
                                                             active_effect_span,
                                                             branch_step_filter,
                                                             user_passive_bullet,
                                                             active_step_idx,
                                                             active_step_range,
+                                                            selection_version,
                                                         )}
                                                     } else {
                                                         for (entry_pos , (local_pos , idx , desig_entry)) in owned_entries.into_iter().enumerate() {
@@ -11158,12 +11573,12 @@ pub fn DuelBoardView(
                                                                 &visible_indices_rc,
                                                                 needs_playback_filter,
                                                                 active_tab_span,
-                                                                is_playing,
                                                                 active_effect_span,
                                                                 branch_step_filter,
                                                                 user_passive_bullet,
                                                                 active_step_idx,
                                                                 active_step_range,
+                                                                selection_version,
                                                             )}
                                                         }
                                                     }
@@ -11197,12 +11612,12 @@ pub fn DuelBoardView(
                                 &visible_indices_rc,
                                 needs_playback_filter,
                                 active_tab_span,
-                                is_playing,
                                 active_effect_span,
                                 branch_step_filter,
                                 user_passive_bullet,
                                 active_step_idx,
                                 active_step_range,
+                                selection_version,
                             )}
                         }
                     }
@@ -11251,12 +11666,12 @@ pub fn DuelBoardView(
                         &visible_indices_rc,
                         needs_playback_filter,
                         active_tab_span,
-                        is_playing,
                         active_effect_span,
                         branch_step_filter,
                         user_passive_bullet,
                         active_step_idx,
                         active_step_range,
+                        selection_version,
                     )}
                 }
             }
@@ -11307,12 +11722,12 @@ pub fn DuelBoardView(
                                         &modals_prev,
                                         card_id,
                                         StepNavDirection::Prev,
-                                        is_playing,
                                         eff_sig,
                                         filter_sig,
                                         passive_sig,
                                         active_step_idx,
                                         active_step_range,
+                                        selection_version,
                                     );
                                 }
                             },
@@ -11322,42 +11737,23 @@ pub fn DuelBoardView(
                             class: "secondary-btn",
                             id: "play-all-steps-btn",
                             r#type: "button",
-                            disabled: scope.visible_stops.is_empty(),
                             onclick: {
                                 let stops_play = Rc::clone(&visible_stops_rc);
                                 let indices_play = Rc::clone(&visible_indices_rc);
-                                let mut eff_sig = active_effect_span;
-                                let mut filter_sig = branch_step_filter;
-                                let passive_sig = user_passive_bullet;
                                 move |_| {
-                                    if !stops_play.is_empty() {
-                                        let next_play = !is_playing();
-                                        if let Some(ref mut esig) = eff_sig {
-                                            if active_tab_span.is_some() {
-                                                esig.set(active_tab_span);
-                                            }
-                                        }
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(
-                                                if needs_playback_filter && !indices_play.is_empty()
-                                                {
-                                                    Some(Rc::clone(&indices_play))
-                                                } else {
-                                                    None
-                                                },
-                                            );
-                                        }
-                                        if next_play {
-                                            apply_playthrough_stop_to_signals(
-                                                stops_play[0],
-                                                card_id,
-                                                passive_sig,
-                                                active_step_idx,
-                                                active_step_range,
-                                            );
-                                        }
-                                        is_playing.set(next_play);
-                                    }
+                                    toggle_board_playback(
+                                        is_playing,
+                                        &stops_play,
+                                        card_id,
+                                        active_tab_span,
+                                        needs_playback_filter,
+                                        &indices_play,
+                                        active_effect_span,
+                                        branch_step_filter,
+                                        user_passive_bullet,
+                                        active_step_idx,
+                                        active_step_range,
+                                    );
                                 }
                             },
                             if is_playing() {
@@ -11385,12 +11781,12 @@ pub fn DuelBoardView(
                                         &modals_next,
                                         card_id,
                                         StepNavDirection::Next,
-                                        is_playing,
                                         eff_sig,
                                         filter_sig,
                                         passive_sig,
                                         active_step_idx,
                                         active_step_range,
+                                        selection_version,
                                     );
                                 }
                             },
@@ -11405,6 +11801,7 @@ pub fn DuelBoardView(
                     div { class: "duel-board-wrapper",
                         svg {
                     id: "duel-board-svg",
+                    class: if duel_motion_active { "duel-board-motion-active" } else { "" },
                     view_box: "0 0 720 680",
                     xmlns: "http://www.w3.org/2000/svg",
                     role: "img",
@@ -12467,12 +12864,12 @@ pub fn DuelBoardView(
                                                                 tab_span,
                                                                 tab_start,
                                                                 tab_count,
-                                                                is_playing,
                                                                 eff_sig,
                                                                 filter_sig,
                                                                 passive_for_tab,
                                                                 active_step_idx,
                                                                 active_step_range,
+                                                                selection_version,
                                                             );
                                                         },
                                                         span { class: "effect-accordion-lead",
@@ -12839,8 +13236,9 @@ fn render_flying_card_token_svg(arc: &ArcTransition) -> Element {
                                 }
                                 animateMotion {
                                     dur: "{dur}",
-                                    begin: "{begin}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(begin.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                     path: "{wp}",
                                 }
                             }
@@ -12900,13 +13298,17 @@ fn render_flying_card_token_svg(arc: &ArcTransition) -> Element {
                         values: "1.05;0.95;0.35",
                         "keyTimes": "0;0.68;1",
                         dur: "{dur}",
-                        "repeatCount": "indefinite",
+                        "repeatCount": smil_repeat_count(),
+                        begin: smil_begin("0s"),
+                        fill: "freeze",
                     }
                 }
             }
             animateMotion {
                 dur: "{dur}",
-                "repeatCount": "indefinite",
+                "repeatCount": smil_repeat_count(),
+                begin: smil_begin("0s"),
+                fill: "freeze",
                 path: "{arc.d_path}",
             }
         }
@@ -13125,8 +13527,9 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
                         "stroke-dasharray": "2 1",
                         animateMotion {
                             dur: "1.65s",
-                            begin: "0.45s",
-                            "repeatCount": "indefinite",
+                            begin: smil_begin("0.45s"),
+                            "repeatCount": smil_repeat_count(),
+                            fill: "freeze",
                             path: "{b_path}",
                         }
                     }
@@ -13177,7 +13580,9 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
                             fill: "#A7F3D0",
                             animateMotion {
                                 dur: "0.95s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                                 path: "{tether_d}",
                             }
                         }
@@ -13210,8 +13615,9 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
                     "stroke-width": "0.9",
                     animateMotion {
                         dur: "1.05s",
-                        begin: if m_idx.is_multiple_of(2) { "0s" } else { "0.25s" },
-                        "repeatCount": "indefinite",
+                        begin: smil_begin( if m_idx.is_multiple_of(2) { "0s" } else { "0.25s" }),
+                        "repeatCount": smil_repeat_count(),
+                        fill: "freeze",
                         path: "{trail.d_path}",
                     }
                 }
@@ -14092,7 +14498,9 @@ fn render_single_slot_vfx_body(pulse: &PulseIndicator, cx: i32) -> Element {
                         "attributeName": "r",
                         values: "{pulse_anim}",
                         dur: "1.2s",
-                        "repeatCount": "indefinite",
+                        "repeatCount": smil_repeat_count(),
+                        begin: smil_begin("0s"),
+                        fill: "freeze",
                     }
                 }
             }
@@ -14139,7 +14547,9 @@ fn render_copy_effect_transfer_arc_svg(pulse: &PulseIndicator, cx: i32) -> Eleme
                 "stroke-width": "1.1",
                 animateMotion {
                     dur: "1.2s",
-                    "repeatCount": "indefinite",
+                    "repeatCount": smil_repeat_count(),
+                    begin: smil_begin("0s"),
+                    fill: "freeze",
                     path: "{copy_arc}",
                 }
             }
@@ -14312,7 +14722,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                     "attributeName": "stroke-opacity",
                     values: if pulse.is_temporary { "0.35;0.92;0.35" } else { "0.65;1;0.65" },
                     dur: "1.35s",
-                    "repeatCount": "indefinite",
+                    "repeatCount": smil_repeat_count(),
+                    begin: smil_begin("0s"),
+                    fill: "freeze",
                 }
             }
 
@@ -14344,15 +14756,17 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "0 13;0 -15",
                                     dur: "1.15s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0;1;0",
                                     dur: "1.15s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -14404,15 +14818,17 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "0 -13;0 15",
                                     dur: "1.15s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0;1;0",
                                     dur: "1.15s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -14449,7 +14865,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "opacity",
                             values: "0.35;1;0.35",
                             dur: "1.2s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     polygon {
@@ -14460,7 +14878,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "0 0;-5 -5;0 0",
                             dur: "1.2s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     polygon {
@@ -14471,7 +14891,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "0 0;5 5;0 0",
                             dur: "1.2s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     g { class: "duel-anim-surge-pop",
@@ -14508,13 +14930,17 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "r",
                             values: "8;23",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.95;0",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     circle {
@@ -14528,15 +14954,17 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "r",
                             values: "8;23",
                             dur: "1.1s",
-                            begin: "-0.55s",
-                            "repeatCount": "indefinite",
+                            begin: smil_begin("-0.55s"),
+                            "repeatCount": smil_repeat_count(),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.95;0",
                             dur: "1.1s",
-                            begin: "-0.55s",
-                            "repeatCount": "indefinite",
+                            begin: smil_begin("-0.55s"),
+                            "repeatCount": smil_repeat_count(),
+                            fill: "freeze",
                         }
                     }
                     g { class: "duel-anim-surge-pop",
@@ -14577,7 +15005,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "0 0;0 -3;0 0",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     rect {
@@ -14594,7 +15024,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "0 0;0 3;0 0",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     line {
@@ -14609,13 +15041,17 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "x2",
                             values: "-18;22;22",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.2;1;0.3",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     rect {
@@ -14646,7 +15082,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             from: "0 0 0",
                             to: "360 0 0",
                             dur: "1.9s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         path {
                             d: "M -15 -4 A 16 16 0 0 1 13 -9",
@@ -14706,7 +15144,9 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "opacity",
                             values: "0.35;0.95;0.35",
                             dur: "1.3s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     rect {
@@ -14772,7 +15212,9 @@ fn render_position_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             values: "0;90;90;0",
                             "keyTimes": "0;0.42;0.82;1",
                             dur: "1.8s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         rect {
                             x: "-16",
@@ -14842,7 +15284,9 @@ fn render_position_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             values: "90;0;0;90",
                             "keyTimes": "0;0.42;0.82;1",
                             dur: "1.8s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         rect {
                             x: "-16",
@@ -14903,7 +15347,9 @@ fn render_position_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             values: "0;90;90;0;0",
                             "keyTimes": "0;0.34;0.54;0.86;1",
                             dur: "2.0s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         rect {
                             x: "-16",
@@ -15136,7 +15582,9 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                         from: "20",
                         to: "0",
                         dur: "1.1s",
-                        "repeatCount": "indefinite",
+                        "repeatCount": smil_repeat_count(),
+                        begin: smil_begin("0s"),
+                        fill: "freeze",
                     }
                 }
                 // Blue Scale Diamond Beacon & Red Scale Diamond Beacon on S/T slots 1 & 5
@@ -15159,7 +15607,9 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "scale",
                                 values: "0.88;1.18;0.88",
                                 dur: "1.3s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         if is_directional {
@@ -15173,13 +15623,17 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "{dir_vals}",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0;1;0",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -15229,15 +15683,17 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "0 14;0 -16",
                                 dur: "1.15s",
-                                begin: "{star_delays[i]}",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin(star_delays[i]),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0;1;0",
                                 dur: "1.15s",
-                                begin: "{star_delays[i]}",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin(star_delays[i]),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                             "★"
                         }
@@ -15277,15 +15733,17 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "0 -14;0 16",
                                 dur: "1.15s",
-                                begin: "{star_delays[i]}",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin(star_delays[i]),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0;1;0",
                                 dur: "1.15s",
-                                begin: "{star_delays[i]}",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin(star_delays[i]),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                             "★"
                         }
@@ -15334,13 +15792,17 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "{dir_vals}",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0;1;0",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -15373,7 +15835,9 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             from: "0 0 0",
                             to: "360 0 0",
                             dur: "2.8s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         circle {
                             cx: "0",
@@ -15473,8 +15937,9 @@ fn render_counter_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "stroke-width": "0.9",
                             animateMotion {
                                 dur: "1.15s",
-                                begin: if a_idx == 1 { "-0.4s" } else { "0s" },
-                                "repeatCount": "indefinite",
+                                begin: smil_begin( if a_idx == 1 { "-0.4s" } else { "0s" }),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                                 path: "{d_arc}",
                             }
                         }
@@ -15489,7 +15954,9 @@ fn render_counter_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "6;13;6",
                                 dur: "1.15s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                     }
@@ -15549,13 +16016,17 @@ fn render_counter_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                     "attributeName": "r",
                     values: if is_remove { "16;7" } else { "7;19" },
                     dur: "1.15s",
-                    "repeatCount": "indefinite",
+                    "repeatCount": smil_repeat_count(),
+                    begin: smil_begin("0s"),
+                    fill: "freeze",
                 }
                 animate {
                     "attributeName": "opacity",
                     values: "0.85;0",
                     dur: "1.15s",
-                    "repeatCount": "indefinite",
+                    "repeatCount": smil_repeat_count(),
+                    begin: smil_begin("0s"),
+                    fill: "freeze",
                 }
             }
             for i in 0..3usize {
@@ -15570,15 +16041,17 @@ fn render_counter_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "{motion_vals}",
                             dur: "1.15s",
-                            begin: "{delays[i]}",
-                            "repeatCount": "indefinite",
+                            begin: smil_begin(delays[i]),
+                            "repeatCount": smil_repeat_count(),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "{opacity_vals}",
                             dur: "1.15s",
-                            begin: "{delays[i]}",
-                            "repeatCount": "indefinite",
+                            begin: smil_begin(delays[i]),
+                            "repeatCount": smil_repeat_count(),
+                            fill: "freeze",
                         }
                     }
                 }
@@ -15648,15 +16121,17 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     "attributeName": "stroke-dashoffset",
                                     values: "48;0;-48",
                                     dur: "1.05s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0;1;0",
                                     dur: "1.05s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -15703,7 +16178,9 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             fill: "#FEF08A",
                             animateMotion {
                                 dur: "1.1s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                                 path: "{redir_path}",
                             }
                         }
@@ -15720,7 +16197,9 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "12;16;12",
                                 dur: "1.2s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         path {
@@ -15744,7 +16223,9 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "{lunge_vals}",
                                 dur: "1.05s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                             rect {
                                 x: "-21",
@@ -15809,7 +16290,9 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "attributeName": "r",
                             values: "13;20;13",
                             dur: "1.2s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     text {
@@ -15852,7 +16335,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "-1 0;-6 -2;-1 0",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         rect {
@@ -15869,7 +16354,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "1 0;6 2;1 0",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         rect {
@@ -15905,13 +16392,17 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "10;22",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0.85;0",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         g { class: "duel-anim-dna-wave",
@@ -15964,13 +16455,17 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "11;23",
                                 dur: "1.35s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0.9;0",
                                 dur: "1.35s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         rect {
@@ -15994,7 +16489,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "opacity",
                                 values: "0.2;0.85;0.2",
                                 dur: "1.2s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         text {
@@ -16119,7 +16616,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "9;13;9",
                                 dur: "1.25s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         circle {
@@ -16133,7 +16632,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "r",
                                 values: "13;9;13",
                                 dur: "1.25s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         rect {
@@ -16171,7 +16672,9 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "opacity",
                                 values: "0.55;1;0.55",
                                 dur: "1.2s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         line {
@@ -16238,7 +16741,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 r#type: "translate",
                                 values: "{sweep_vals}",
                                 dur: "1.8s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         // Animated scanning eye with tracking iris
@@ -16261,7 +16766,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "-6 0;6 0;-6 0",
                                     dur: "1.8s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                             circle {
@@ -16274,7 +16781,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     r#type: "translate",
                                     values: "-6 0;6 0;-6 0",
                                     dur: "1.8s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         }
@@ -16354,7 +16863,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                 "attributeName": "opacity",
                                 values: "0.2;1;0.2",
                                 dur: "1.65s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                     }
@@ -16403,7 +16914,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "-6 0;-11 -3;-6 0",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         rect {
                             x: "-10",
@@ -16422,7 +16935,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             r#type: "translate",
                             values: "6 0;11 3;6 0",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         rect {
                             x: "-10",
@@ -16479,8 +16994,9 @@ fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                                     values: "0 0;{fx} {slide_y};{fx} {slide_y};0 0",
                                     "keyTimes": "0;0.38;0.74;1",
                                     dur: "1.7s",
-                                    begin: "{delay}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(delay.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                 }
                                 g { transform: "rotate({deg})",
                                     rect {
@@ -16574,7 +17090,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             r#type: "translate",
                             values: "0 0;0 480;0 0",
                             dur: "2.0s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     if draw_other_side_ring {
@@ -16597,7 +17115,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                                             "attributeName": "r",
                                             values: "12;17;12",
                                             dur: "1.2s",
-                                            "repeatCount": "indefinite",
+                                            "repeatCount": smil_repeat_count(),
+                                            begin: smil_begin("0s"),
+                                            fill: "freeze",
                                         }
                                     }
                                     path {
@@ -16624,7 +17144,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             "attributeName": "r",
                             values: "12;17;12",
                             dur: "1.2s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     path {
@@ -16779,7 +17301,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             r#type: "translate",
                             values: "0 2;0 -4;0 4;0 2",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     circle {
@@ -16793,13 +17317,17 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             "attributeName": "r",
                             values: "11;22",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.95;0",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     g { class: "duel-anim-surge-pop",
@@ -16839,7 +17367,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             "attributeName": "r",
                             values: "10;14;10",
                             dur: "1.35s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     line {
@@ -16902,7 +17432,9 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element 
                             "attributeName": "r",
                             values: "10;14;10",
                             dur: "1.25s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     path {
@@ -17122,7 +17654,9 @@ fn render_lp_hud_svg(state: &LpHudState) -> Element {
                             "stroke-width": "0.8",
                             animateMotion {
                                 dur: "1.05s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                                 path: if is_opp {
                                     format!("M {} {} L {} {} L {} {}", hud.cx - 30, hud.y + hud.h + 20, hud.cx - 10, hud.y + hud.h, hud.cx - 44, hud.y + hud.h + 11)
                                 } else {
@@ -17133,7 +17667,9 @@ fn render_lp_hud_svg(state: &LpHudState) -> Element {
                                 "attributeName": "opacity",
                                 values: "0;1;1;0",
                                 dur: "1.05s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         circle {
@@ -17141,8 +17677,9 @@ fn render_lp_hud_svg(state: &LpHudState) -> Element {
                             fill: "#F43F5E",
                             animateMotion {
                                 dur: "1.05s",
-                                begin: "-0.6s",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin("-0.6s"),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                                 path: if is_opp {
                                     format!("M {} {} L {} {} L {} {}", hud.cx + 28, hud.y + hud.h + 20, hud.cx + 12, hud.y + hud.h, hud.cx + 44, hud.y + hud.h + 10)
                                 } else {
@@ -17153,8 +17690,9 @@ fn render_lp_hud_svg(state: &LpHudState) -> Element {
                                 "attributeName": "opacity",
                                 values: "0;1;1;0",
                                 dur: "1.05s",
-                                begin: "-0.6s",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin("-0.6s"),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                         }
                     }
@@ -17253,13 +17791,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                             "attributeName": "r",
                             values: "3;15;3",
                             dur: "1.3s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.95;0;0.95",
                             dur: "1.3s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                 }
@@ -17316,13 +17858,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                             "attributeName": "r",
                             values: "4;20;4",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                         animate {
                             "attributeName": "opacity",
                             values: "0.95;0;0.95",
                             dur: "1.1s",
-                            "repeatCount": "indefinite",
+                            "repeatCount": smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                 }
@@ -17358,13 +17904,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "attributeName": "r",
                                     values: if traj.kind == LpOverlayVisualKind::DoubleDamage { "14;24;14" } else { "22;12;22" },
                                     dur: "1.15s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0.9;0.1;0.9",
                                     dur: "1.15s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                             text {
@@ -17395,7 +17945,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                 circle { r: "4.5", fill: "#FEF08A", stroke: "{traj.stroke_color}", "stroke-width": "1.4" }
                                 animateMotion {
                                     dur: "{burn_orb_dur}",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                     path: "{traj.d_path}",
                                 }
                             }
@@ -17405,8 +17957,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                 opacity: "0.78",
                                 animateMotion {
                                     dur: "{burn_orb_dur}",
-                                    begin: "{burn_trail_begin}",
-                                    "repeatCount": "indefinite",
+                                    begin: smil_begin(burn_trail_begin.to_string()),
+                                    "repeatCount": smil_repeat_count(),
+                                    fill: "freeze",
                                     path: "{traj.d_path}",
                                 }
                             }
@@ -17422,13 +17975,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "attributeName": "r",
                                     values: "4;22;4",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0.95;0;0.95",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         },
@@ -17441,8 +17998,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     line { x1: "0", y1: "-3", x2: "0", y2: "3", stroke: "#ECFDF5", "stroke-width": "1.5" }
                                     animateMotion {
                                         dur: "1.15s",
-                                        begin: "{delay}",
-                                        "repeatCount": "indefinite",
+                                        begin: smil_begin(delay.to_string()),
+                                        "repeatCount": smil_repeat_count(),
+                                        fill: "freeze",
                                         path: "{traj.d_path}",
                                     }
                                 }
@@ -17458,13 +18016,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "attributeName": "r",
                                     values: "5;19;5",
                                     dur: "1.25s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0.85;0;0.85",
                                     dur: "1.25s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         },
@@ -17479,8 +18041,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "stroke-width": "1.5",
                                     animateMotion {
                                         dur: "1.15s",
-                                        begin: "{delay}",
-                                        "repeatCount": "indefinite",
+                                        begin: smil_begin(delay.to_string()),
+                                        "repeatCount": smil_repeat_count(),
+                                        fill: "freeze",
                                         path: "{traj.d_path}",
                                     }
                                 }
@@ -17496,13 +18059,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "attributeName": "r",
                                     values: "16;4;16",
                                     dur: "1.15s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0.2;0.9;0.2",
                                     dur: "1.15s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         },
@@ -17518,7 +18085,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                 "stroke-width": "1.4",
                                 animateMotion {
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                     rotate: "auto",
                                     path: "{traj.d_path}",
                                 }
@@ -17534,13 +18103,17 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                                     "attributeName": "r",
                                     values: "4;21;4",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                                 animate {
                                     "attributeName": "opacity",
                                     values: "0.95;0;0.95",
                                     dur: "1.1s",
-                                    "repeatCount": "indefinite",
+                                    "repeatCount": smil_repeat_count(),
+                                    begin: smil_begin("0s"),
+                                    fill: "freeze",
                                 }
                             }
                         },
@@ -17772,13 +18345,17 @@ fn render_center_stage_svg(cs: &CenterStageOverlay) -> Element {
                                 "attributeName": "r",
                                 values: "8;26",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0.9;0",
                                 dur: "1.4s",
-                                "repeatCount": "indefinite",
+                                "repeatCount": smil_repeat_count(),
+                                begin: smil_begin("0s"),
+                                fill: "freeze",
                             }
                         }
                         circle {
@@ -17793,15 +18370,17 @@ fn render_center_stage_svg(cs: &CenterStageOverlay) -> Element {
                                 "attributeName": "r",
                                 values: "8;26",
                                 dur: "1.4s",
-                                begin: "-0.7s",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin("-0.7s"),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                             animate {
                                 "attributeName": "opacity",
                                 values: "0.85;0",
                                 dur: "1.4s",
-                                begin: "-0.7s",
-                                "repeatCount": "indefinite",
+                                begin: smil_begin("-0.7s"),
+                                "repeatCount": smil_repeat_count(),
+                                fill: "freeze",
                             }
                         }
                         // Proclamation Seal Stamp
@@ -18363,13 +18942,17 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                                             "attributeName": "r",
                                             values: "{clock_pulse_vals}",
                                             dur: "1.4s",
-                                            "repeatCount": "indefinite",
+                                            "repeatCount": smil_repeat_count(),
+                                            begin: smil_begin("0s"),
+                                            fill: "freeze",
                                         }
                                         animate {
                                             "attributeName": "opacity",
                                             values: "0.9;0.1;0.9",
                                             dur: "1.4s",
-                                            "repeatCount": "indefinite",
+                                            "repeatCount": smil_repeat_count(),
+                                            begin: smil_begin("0s"),
+                                            fill: "freeze",
                                         }
                                     }
                                     circle {
@@ -18447,7 +19030,9 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                     "stroke-width": "1.2",
                     animateMotion {
                         dur: "1.15s",
-                        "repeatCount": "indefinite",
+                        "repeatCount": smil_repeat_count(),
+                        begin: smil_begin("0s"),
+                        fill: "freeze",
                         path: "{arc_d}",
                     }
                 }
@@ -23466,10 +24051,10 @@ mod tests {
             );
         }
 
-        // 2. All 35 living Duel Board CSS mechanic animations (Tickets 1 + 2 + 3) must remain
-        // active at their normal snappy 1.0x durations, `@media (prefers-reduced-motion: reduce)`
-        // must neither disable, hide, nor slow them down, and zero resting elements may carry
-        // `will-change` layer promotions.
+        // 2. All living Duel Board CSS mechanic animations (Tickets 1 + 2 + 3) keep their normal
+        // snappy 1.0x durations while paused at rest, resume only under the active-motion class
+        // (including under `prefers-reduced-motion: reduce` for user-initiated playback), and
+        // never carry resting `will-change` layer promotions.
         let parse_css_seconds = |token: &str| -> Option<f64> {
             let trimmed = token.trim();
             if let Some(ms) = trimmed.strip_suffix("ms") {
@@ -23529,6 +24114,7 @@ mod tests {
             (".duel-anim-extra-ns-halo", 2.8),
             (".duel-anim-fasttrack-bolt", 1.15),
             (".duel-anim-origin-beacon", 1.85),
+            (".duel-or-feeder-path", 1.15),
         ] {
             let base_anim = find_rule_prop(&rules, None, anim_sel, "animation");
             let base_anim_val = base_anim.unwrap_or_else(|| {
@@ -23556,13 +24142,28 @@ mod tests {
                 (base_secs - expected_base_secs).abs() < 1e-6,
                 "{anim_sel} base animation duration must remain at normal speed ({expected_base_secs}s), got {base_secs}s (`{base_anim_val}`)"
             );
-            for forbidden_prop in [
-                "animation",
-                "animation-duration",
-                "animation-play-state",
-                "display",
-                "will-change",
-            ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, anim_sel, "animation-play-state"),
+                Some("paused"),
+                "{anim_sel} must be paused at rest on Bootcamp Duel Board routes"
+            );
+            let active_sel = format!(".duel-board-motion-active {anim_sel}");
+            assert_eq!(
+                find_rule_prop(&rules, None, &active_sel, "animation-play-state"),
+                Some("running"),
+                "{anim_sel} must resume only when the Duel Board is actively playing"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, reduced_media, anim_sel, "animation"),
+                None,
+                "{anim_sel} must remain live under prefers-reduced-motion: reduce (resting pause already prevents motion at rest)"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, reduced_media, anim_sel, "animation-play-state"),
+                None,
+                "{anim_sel} must not be force-paused under prefers-reduced-motion: reduce when playback is active"
+            );
+            for forbidden_prop in ["animation-duration", "display", "will-change"] {
                 assert_eq!(
                     find_rule_prop(&rules, reduced_media, anim_sel, forbidden_prop),
                     None,
@@ -23571,16 +24172,33 @@ mod tests {
             }
         }
 
-        // 2b. Wildcard/substring selector guard: NO rule inside `@media (prefers-reduced-motion: reduce)`
-        // may target `duel-anim-` or `duel-or-feeder-path` (including `[class*="duel-anim-"]`).
+        // 2b. Coverage invariant: every infinite Duel Board animation selector in base CSS must
+        // have a resting paused state and must not be disabled under prefers-reduced-motion.
         for rule in &rules {
-            if rule.media == reduced_media {
-                for sel in &rule.selectors {
-                    assert!(
-                        !sel.contains("duel-anim-") && !sel.contains("duel-or-feeder-path"),
-                        "prefers-reduced-motion: reduce must not target living Duel Board animations, found selector `{sel}`"
-                    );
+            if rule.media.is_some() {
+                continue;
+            }
+            let has_infinite_animation = rule.declarations.iter().any(|(prop, value)| {
+                (*prop == "animation" || *prop == "animation-name")
+                    && value.split_whitespace().any(|token| token == "infinite")
+            });
+            if !has_infinite_animation {
+                continue;
+            }
+            for sel in &rule.selectors {
+                if !sel.starts_with(".duel-anim-") && *sel != ".duel-or-feeder-path" {
+                    continue;
                 }
+                assert_eq!(
+                    find_rule_prop(&rules, None, sel, "animation-play-state"),
+                    Some("paused"),
+                    "{sel} must be paused at rest on Bootcamp Duel Board routes"
+                );
+                assert_eq!(
+                    find_rule_prop(&rules, reduced_media, sel, "animation"),
+                    None,
+                    "{sel} must remain live for active playback under prefers-reduced-motion: reduce"
+                );
             }
         }
 
@@ -32897,7 +33515,8 @@ mod tests {
             .find_by_class(0, "duel-or-junction-hub")
             .is_empty());
 
-        // 3. CSS living-animation invariant for `.duel-or-feeder-path` (stays live under reduced motion)
+        // 3. CSS resting-motion invariant for `.duel-or-feeder-path` (paused at rest,
+        // resumed only for active playback, and never disabled under reduced motion).
         let css_raw = include_str!("../../../../web/styles.css");
         let css_clean = strip_css_comments(css_raw);
         let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
@@ -32909,6 +33528,11 @@ mod tests {
             "Expected duel-or-feeder-march animation, got `{base_anim}`"
         );
         assert_eq!(
+            find_rule_prop(&rules, None, ".duel-or-feeder-path", "animation-play-state"),
+            Some("paused"),
+            ".duel-or-feeder-path must pause at rest on Bootcamp Duel Board routes"
+        );
+        assert_eq!(
             find_rule_prop(
                 &rules,
                 Some("(prefers-reduced-motion: reduce)"),
@@ -32916,7 +33540,17 @@ mod tests {
                 "animation"
             ),
             None,
-            ".duel-or-feeder-path must stay live under prefers-reduced-motion: reduce"
+            ".duel-or-feeder-path playback must stay live under prefers-reduced-motion: reduce"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".duel-board-motion-active .duel-or-feeder-path",
+                "animation-play-state"
+            ),
+            Some("running"),
+            ".duel-or-feeder-path must resume during active playback"
         );
     }
 
@@ -38324,12 +38958,12 @@ mod tests {
                     recipe.block_span,
                     recipe.step_start,
                     recipe.step_count,
-                    is_playing,
                     active_effect_span,
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
                     Some(active_passive_bullet),
+                    None,
                 );
             }));
 
@@ -39191,12 +39825,12 @@ mod tests {
                             tab.block_span,
                             tab.step_start,
                             tab.step_count,
-                            is_playing,
                             active_effect_span,
                             active_step_idx,
                             active_step_range,
                             Some(branch_step_filter),
                             Some(active_passive_bullet),
+                            None,
                         );
                     } else {
                         apply_effect_accordion_selection(
@@ -39206,12 +39840,12 @@ mod tests {
                             tab.block_span,
                             tab.step_start,
                             tab.step_count,
-                            is_playing,
                             Some(active_effect_span),
                             Some(branch_step_filter),
                             active_passive_bullet,
                             active_step_idx,
                             active_step_range,
+                            None,
                         );
                     }
                 }));
@@ -39286,6 +39920,10 @@ mod tests {
             });
             vdom.render_immediate(&mut dom);
             let recipe_snap = snap.borrow().clone();
+            assert!(
+                recipe_snap.is_playing,
+                "Selecting accordion/recipe tab {t_idx} while playing must keep autoplay running"
+            );
 
             assert_eq!(
                 acc_snap, recipe_snap,
@@ -39588,12 +40226,12 @@ mod tests {
                             sp,
                             st,
                             cnt,
-                            is_playing,
                             active_effect_span,
                             active_step_idx,
                             active_step_range,
                             Some(branch_step_filter),
                             Some(active_passive_bullet),
+                            None,
                         );
                     } else {
                         is_playing.set(false);
@@ -42171,12 +42809,12 @@ mod tests {
                     &modals_cb,
                     37818794,
                     dir,
-                    is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
                     active_passive_bullet,
                     active_step_idx,
                     active_step_range,
+                    None,
                 )
             }));
 
@@ -42232,7 +42870,10 @@ mod tests {
         let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
         assert!(!is_disabled(&dom, prev_btn));
         assert!(!is_disabled(&dom, next_btn));
-        assert!(is_disabled(&dom, play_btn));
+        assert!(
+            !is_disabled(&dom, play_btn),
+            "Play/Pause must stay actionable on passive zero-stop effect ①"
+        );
 
         // 1. Next from passive Effect ① -> lands on passive Effect ② (NOT skipping to Effect ③!)
         assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Next));
@@ -42242,9 +42883,12 @@ mod tests {
         assert_eq!(*out_range.borrow(), (0, 0));
         assert!(out_filter.borrow().is_none());
         let play_btn_e2 = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
-        assert!(is_disabled(&dom, play_btn_e2));
+        assert!(
+            !is_disabled(&dom, play_btn_e2),
+            "Play/Pause must stay actionable on passive zero-stop effect ②"
+        );
 
-        // 2. Next from passive Effect ② -> enters Effect ③ (frame 0), enabling #play-all-steps-btn
+        // 2. Next from passive Effect ② -> enters Effect ③ (frame 0), keeping #play-all-steps-btn enabled
         assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Next));
         vdom.render_immediate(&mut dom);
         assert_eq!(*out_span.borrow(), Some(tab_spans[2]));
@@ -42279,7 +42923,10 @@ mod tests {
             "Wrapping onto passive Effect ① must clear branch_step_filter"
         );
         let play_btn_wrapped = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
-        assert!(is_disabled(&dom, play_btn_wrapped));
+        assert!(
+            !is_disabled(&dom, play_btn_wrapped),
+            "Play/Pause must stay actionable after wrapping back to passive zero-stop effect ①"
+        );
 
         // 4. Prev from passive Effect ① -> wraps directly back to Effect ④'s last step!
         assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Prev));
@@ -42420,12 +43067,12 @@ mod tests {
                     &modals_cb,
                     cid,
                     dir,
-                    is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
                     active_passive_bullet,
                     active_step_idx,
                     active_step_range,
+                    None,
                 );
                 (ok, branch_step_filter.peek().clone())
             }));
@@ -42607,8 +43254,8 @@ mod tests {
             }
             #[component]
             fn SurfaceParityHarness(props: SurfaceParityProps) -> Element {
-                let is_playing = use_signal(|| true);
                 let active_effect_span = use_signal(|| None::<Span>);
+                let selection_version = use_signal(|| 0u32);
                 let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
                 let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
                 let active_step_idx = use_signal(|| Some(0usize));
@@ -42624,12 +43271,12 @@ mod tests {
                     props.tab_span,
                     props.tab_start,
                     props.tab_count,
-                    is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
                     active_passive_bullet,
                     active_step_idx,
                     active_step_range,
+                    None,
                 );
                 snaps.push((
                     *active_effect_span.peek(),
@@ -42646,12 +43293,12 @@ mod tests {
                     props.tab_span,
                     props.tab_start,
                     props.tab_count,
-                    is_playing,
                     active_effect_span,
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
                     Some(active_passive_bullet),
+                    None,
                 );
                 snaps.push((
                     *active_effect_span.peek(),
@@ -42667,7 +43314,7 @@ mod tests {
                     props.card_id,
                     props.tab_start,
                     props.tab_count,
-                    is_playing,
+                    Some(selection_version),
                     active_step_idx,
                     active_step_range,
                     Some(active_effect_span),
@@ -42893,12 +43540,12 @@ mod tests {
                     &meta_cb.modal_groups,
                     card_id,
                     dir,
-                    is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
                     active_passive_bullet,
                     active_step_idx,
                     active_step_range,
+                    None,
                 )
             }));
 
@@ -43280,7 +43927,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_embed_board_renders_live_smil_animations_immediately() {
+    fn compact_embed_board_autoplays_live_css_and_smil_motion_on_load() {
         use crate::components::card_hover_preview::tests::TestDom;
         use crate::components::duel_board_aura::tests::compile_with_gist;
 
@@ -43300,7 +43947,8 @@ mod tests {
             let active_step_idx = use_signal(|| Some(0usize));
             let active_step_range = use_signal(|| (0usize, props.steps.len()));
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
-            let is_playing = use_signal(|| false);
+            // Auto-play default: boards start playing/animating on load without a Play click.
+            let is_playing = use_signal(|| true);
             rsx! {
                 DuelBoardView {
                     visual_steps: Rc::clone(&props.steps),
@@ -43346,7 +43994,7 @@ mod tests {
         let mut dom = TestDom::new();
         vdom.rebuild(&mut dom);
 
-        // 1. Compact embed class is preserved and never carries any paused class.
+        // 1. Compact embed class is preserved and auto-play immediately opts into active motion.
         let sections = dom.find_by_tag(0, "section");
         assert!(!sections.is_empty());
         let section_cls = dom.attr(sections[0], "class").unwrap_or("");
@@ -43354,22 +44002,52 @@ mod tests {
             section_cls.contains("duel-board-compact-embed"),
             "Compact DuelBoardView must carry .duel-board-compact-embed, got `{section_cls}`"
         );
+        let board_svg = dom
+            .find_by_attr(0, "id", Some("duel-board-svg"))
+            .first()
+            .copied()
+            .expect("#duel-board-svg must mount");
         assert!(
-            !section_cls.contains("duel-board-animations-paused"),
-            "Compact DuelBoardView must never pause animations at rest"
+            dom.attr(board_svg, "class")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|tok| tok == "duel-board-motion-active"),
+            "Auto-playing compact DuelBoardView must opt into active CSS motion on load"
         );
 
-        // 2. Live kinetic SMIL (<animateMotion> / <animateTransform>) AND CSS `.duel-anim-*`
-        //    classes render immediately with is_playing=false (no Play click required).
+        // 2. SMIL kinetic nodes render live looping timing (repeatCount=indefinite, begin="0s"),
+        //    and CSS `.duel-anim-*` classes remain present.
         let smil_motion = dom.find_by_tag(0, "animateMotion").len();
         let smil_transform = dom.find_by_tag(0, "animateTransform").len();
         assert!(
             smil_motion > 0,
-            "Compact DuelBoardView must immediately emit live <animateMotion> flying tokens"
+            "Compact DuelBoardView must render live <animateMotion> nodes on load"
         );
         assert!(
             smil_motion + smil_transform > 0,
-            "Compact DuelBoardView must emit live SMIL animation nodes"
+            "Compact DuelBoardView must emit SMIL game nodes"
+        );
+        let mut indefinite = 0usize;
+        for tag in ["animate", "animateMotion", "animateTransform"] {
+            for id in dom.find_by_tag(0, tag) {
+                assert_eq!(
+                    dom.attr(id, "fill"),
+                    Some("freeze"),
+                    "Auto-playing compact <{tag}> must keep freeze fill for final state"
+                );
+                if dom.attr(id, "repeatCount") == Some("indefinite") {
+                    indefinite += 1;
+                    assert_ne!(
+                        dom.attr(id, "begin"),
+                        Some("-10s"),
+                        "Auto-playing compact <{tag}> must not start past its end"
+                    );
+                }
+            }
+        }
+        assert!(
+            indefinite > 0,
+            "Auto-playing compact DuelBoardView must loop its SMIL VFX immediately"
         );
 
         let all_g = dom.find_by_tag(0, "g");
@@ -43397,6 +44075,1170 @@ mod tests {
                     "CSS `.duel-anim-*` and SMIL `<animateTransform>` must never share the same `<g>` element"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bootcamp_board_routes_keep_animations_active_while_paused_and_playing() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Props, Clone, PartialEq)]
+        struct BootcampBoardHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            is_playing: bool,
+        }
+
+        #[component]
+        fn BootcampBoardHarness(props: BootcampBoardHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, props.steps.len()));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| props.is_playing);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: true,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    compact_embed: true,
+                }
+            }
+        }
+
+        let render_board =
+            |card_name: &str, desc: &str, card_type: CardType, is_playing: bool| -> TestDom {
+                let (doc, gist, steps_vec) = compile_with_gist(card_name, desc, card_type);
+                let doc = Rc::new(doc);
+                let gist = Rc::new(gist);
+                let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+                let mut vdom = VirtualDom::new_with_props(
+                    BootcampBoardHarness,
+                    BootcampBoardHarnessProps {
+                        card_id: 0,
+                        card_name: card_name.to_string(),
+                        card_type,
+                        doc,
+                        gist,
+                        steps,
+                        is_playing,
+                    },
+                );
+                let mut dom = TestDom::new();
+                vdom.rebuild(&mut dom);
+                dom
+            };
+
+        let assert_animating_smil = |dom: &TestDom, label: &str| {
+            let svg = dom
+                .find_by_attr(0, "id", Some("duel-board-svg"))
+                .first()
+                .copied()
+                .expect("#duel-board-svg must mount");
+            let svg_cls = dom.attr(svg, "class").unwrap_or("");
+            assert!(
+                svg_cls
+                    .split_whitespace()
+                    .any(|tok| tok == "duel-board-motion-active"),
+                "{label}: board must always opt into active CSS motion on visible board views"
+            );
+            let mut smil_count = 0usize;
+            let mut indefinite = 0usize;
+            for tag in ["animate", "animateMotion", "animateTransform", "set"] {
+                for id in dom.find_by_tag(0, tag) {
+                    smil_count += 1;
+                    assert_eq!(
+                        dom.attr(id, "fill"),
+                        Some("freeze"),
+                        "{label}: <{tag}> must freeze its final state"
+                    );
+                    if dom.attr(id, "repeatCount") == Some("indefinite") {
+                        indefinite += 1;
+                        assert_ne!(
+                            dom.attr(id, "begin"),
+                            Some("-10s"),
+                            "{label}: active <{tag}> must not start past its end"
+                        );
+                    }
+                }
+            }
+            assert!(
+                smil_count > 0,
+                "{label}: expected SMIL VFX nodes rendered on the board"
+            );
+            assert!(
+                indefinite > 0,
+                "{label}: board must keep live looping SMIL VFX even when paused"
+            );
+        };
+
+        let scenarios = [
+            (
+                "Nibiru Non-Target Wipe",
+                "During the Main Phase, if your opponent Normal or Special Summoned 5 or more monsters this turn (Quick Effect): You can Tribute as many face-up monsters on the field as possible, and if you do, Special Summon this card from your hand, then Special Summon 1 \"Primal Being Token\" (Rock/LIGHT/Level 11/ATK ?/DEF ?) to your opponent's field.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Dingirsu Xyz Overlay",
+                "2 Level 8 monsters\nYou can only Special Summon \"Dingirsu, the Orcust of the Evening Star(s)\" once per turn. If this card is Special Summoned: You can activate 1 of these effects;\n● Send 1 card your opponent controls to the GY.\n● Attach 1 of your banished Machine monsters to this card as material.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+        ];
+
+        for (name, desc, card_type) in scenarios {
+            let paused_dom = render_board(name, desc, card_type, false);
+            assert_animating_smil(&paused_dom, &format!("{name} paused"));
+
+            let playing_dom = render_board(name, desc, card_type, true);
+            assert_animating_smil(&playing_dom, &format!("{name} playing"));
+        }
+    }
+
+    #[test]
+    fn active_board_smil_restart_selector_covers_rendered_playing_smil_tags() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Props, Clone, PartialEq)]
+        struct PlayingBoardProps {
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+        }
+
+        #[component]
+        fn PlayingBoard(props: PlayingBoardProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, props.steps.len()));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| true);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: true,
+                    card_id: 27267635,
+                    card_name: "Nibiru, the Primal Being".to_string(),
+                    card_type: Some(CardType::MONSTER | CardType::EFFECT),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    compact_embed: true,
+                }
+            }
+        }
+
+        let desc = "During the Main Phase, if your opponent Normal or Special Summoned 5 or more monsters this turn (Quick Effect): You can Tribute as many face-up monsters on the field as possible, and if you do, Special Summon this card from your hand, then Special Summon 1 \"Primal Being Token\" (Rock/LIGHT/Level 11/ATK ?/DEF ?) to your opponent's field.";
+        let (doc, gist, steps_vec) = compile_with_gist(
+            "Nibiru, the Primal Being",
+            desc,
+            CardType::MONSTER | CardType::EFFECT,
+        );
+        let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+        let mut vdom = VirtualDom::new_with_props(
+            PlayingBoard,
+            PlayingBoardProps {
+                doc: Rc::new(doc),
+                gist: Rc::new(gist),
+                steps,
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let selector_tags: Vec<&str> = ACTIVE_BOARD_SMIL_RESTART_SELECTOR
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        let mut rendered_smil = 0usize;
+        for tag in ["animate", "animateMotion", "animateTransform", "set"] {
+            let count = dom.find_by_tag(0, tag).len();
+            rendered_smil += count;
+            if count > 0 {
+                assert!(
+                    selector_tags
+                        .iter()
+                        .any(|selector_tag| selector_tag.eq_ignore_ascii_case(tag)),
+                    "playing board renders <{tag}> SMIL nodes but restart selector `{ACTIVE_BOARD_SMIL_RESTART_SELECTOR}` omits them"
+                );
+            }
+        }
+        assert!(
+            rendered_smil > 0,
+            "playing board must render SMIL nodes so beginElement() restarts visible motion"
+        );
+    }
+
+    #[test]
+    fn continuous_playthrough_loops_through_every_stop_and_wraps_without_stopping() {
+        assert_eq!(next_looping_stop_index(0, 0), None);
+        assert_eq!(next_looping_stop_index(0, 1), Some(0));
+        assert_eq!(next_looping_stop_index(1, 0), None);
+        assert_eq!(next_looping_stop_index(4, 4), None);
+        assert_eq!(next_looping_stop_index(2, 4), Some(3));
+        for stop_count in 1..=6usize {
+            let mut visited = vec![0usize];
+            let mut current = 0usize;
+            for _ in 0..(stop_count * 2 - 1) {
+                let next = next_looping_stop_index(current, stop_count)
+                    .expect("non-empty stop list must keep advancing");
+                visited.push(next);
+                current = next;
+            }
+            assert_eq!(
+                visited.len(),
+                stop_count * 2,
+                "autoplay must never terminate early"
+            );
+            for (cycle_index, &stop) in visited.iter().enumerate() {
+                assert_eq!(
+                    stop,
+                    cycle_index % stop_count,
+                    "autoplay must cycle through every stop and wrap to 0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn board_smil_transition_ends_timelines_only_when_leaving_active_playback() {
+        assert_eq!(
+            resolve_board_smil_action(true, false),
+            BoardSmilAction::Restart,
+            "Starting playback from rest must arm live SMIL timelines"
+        );
+        assert_eq!(
+            resolve_board_smil_action(true, true),
+            BoardSmilAction::Restart,
+            "Continuing/advancing active playback must re-arm SMIL timelines"
+        );
+        assert_eq!(
+            resolve_board_smil_action(false, true),
+            BoardSmilAction::Stop,
+            "Pausing, completing, or hiding an actively-playing board must explicitly end SMIL timelines"
+        );
+        assert_eq!(
+            resolve_board_smil_action(false, false),
+            BoardSmilAction::None,
+            "A board mounted at rest must stay untouched"
+        );
+
+        assert_eq!(
+            RESTING_BOARD_SVG_SELECTOR,
+            "svg#duel-board-svg:not(.duel-board-motion-active)"
+        );
+        let stop_tags: Vec<&str> = ACTIVE_BOARD_SMIL_RESTART_SELECTOR
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        for tag in ["animate", "animateMotion", "animateTransform", "set"] {
+            assert!(
+                stop_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)),
+                "SMIL stop selector must include <{tag}> so no timing element keeps animating at rest"
+            );
+        }
+    }
+
+    #[test]
+    fn spotlight_boomerang_and_column_boards_keep_animations_active_while_paused_and_playing() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Props, Clone, PartialEq)]
+        struct SpotlightBoardHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            is_playing: bool,
+        }
+
+        #[component]
+        fn SpotlightBoardHarness(props: SpotlightBoardHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, props.steps.len()));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| props.is_playing);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: true,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    compact_embed: true,
+                }
+            }
+        }
+
+        let render = |card_id: u32,
+                      name: &str,
+                      desc: &str,
+                      card_type: CardType,
+                      is_playing: bool|
+         -> TestDom {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+            let mut vdom = VirtualDom::new_with_props(
+                SpotlightBoardHarness,
+                SpotlightBoardHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: Rc::new(doc),
+                    gist: Rc::new(gist),
+                    steps,
+                    is_playing,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+
+        let scenarios = [
+            (
+                29301450,
+                "S:P Little Knight",
+                "2 Effect Monsters\nIf this card is Link Summoned using a Fusion, Synchro, Xyz, or Link Monster as material: You can target 1 card on the field or in either GY; banish it, also your monsters cannot attack directly for the rest of this turn. When your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase. You can only use each effect of \"S:P Little Knight\" once per turn.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            ),
+            (
+                10045474,
+                "Infinite Impermanence",
+                "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated.",
+                CardType::TRAP,
+            ),
+        ];
+
+        for (card_id, name, desc, card_type) in scenarios {
+            let active = render(card_id, name, desc, card_type, true);
+            let active_svg = active
+                .find_by_attr(0, "id", Some("duel-board-svg"))
+                .first()
+                .copied()
+                .expect("playing board must mount #duel-board-svg");
+            assert!(
+                active
+                    .attr(active_svg, "class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|tok| tok == "duel-board-motion-active"),
+                "{name}: active playback must opt into .duel-board-motion-active"
+            );
+            let active_indefinite = ["animate", "animateMotion", "animateTransform", "set"]
+                .iter()
+                .flat_map(|tag| active.find_by_tag(0, tag))
+                .filter(|&id| active.attr(id, "repeatCount") == Some("indefinite"))
+                .count();
+            assert!(
+                active_indefinite > 0,
+                "{name}: active playback must loop its SMIL VFX"
+            );
+
+            let paused = render(card_id, name, desc, card_type, false);
+            let paused_svg = paused
+                .find_by_attr(0, "id", Some("duel-board-svg"))
+                .first()
+                .copied()
+                .expect("paused board must mount #duel-board-svg");
+            assert!(
+                paused
+                    .attr(paused_svg, "class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|tok| tok == "duel-board-motion-active"),
+                "{name}: paused visible board must keep active CSS motion"
+            );
+            let mut paused_smil = 0usize;
+            let mut paused_indefinite = 0usize;
+            for tag in ["animate", "animateMotion", "animateTransform", "set"] {
+                for id in paused.find_by_tag(0, tag) {
+                    paused_smil += 1;
+                    assert_eq!(
+                        paused.attr(id, "fill"),
+                        Some("freeze"),
+                        "{name}: paused <{tag}> must freeze at its final keyframe"
+                    );
+                    if paused.attr(id, "repeatCount") == Some("indefinite") {
+                        paused_indefinite += 1;
+                        assert_ne!(
+                            paused.attr(id, "begin"),
+                            Some("-10s"),
+                            "{name}: paused <{tag}> must not start past its end"
+                        );
+                    }
+                }
+            }
+            assert!(
+                paused_smil > 0,
+                "{name}: paused board must keep SMIL VFX views rendered"
+            );
+            assert!(
+                paused_indefinite > 0,
+                "{name}: paused board must keep live looping SMIL VFX"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_effects_and_steps_while_playing_keeps_autoplay_running_until_explicit_pause() {
+        use crate::components::card_dossier::apply_recipe_row_selection;
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::{ScopeId, VirtualDom};
+        use std::cell::RefCell;
+
+        let card_id = 37818794u32;
+        let card_type = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+        let desc = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+        let (doc, gist, steps_vec) = compile_with_gist("Red-Eyes Dark Dragoon", desc, card_type);
+        let doc = Rc::new(doc);
+        let gist = Rc::new(gist);
+        let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+        assert!(
+            steps.len() >= 2,
+            "Dragoon must expose multiple visual steps for selection playback tests"
+        );
+        let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+        let meta = resolve_or_compute_board_meta_cached(
+            &cache,
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(card_type),
+            None,
+        );
+        assert!(meta.actionable_tabs.len() >= 2);
+
+        #[derive(Clone, Copy, Debug)]
+        enum SelectAction {
+            Accordion(usize),
+            Recipe(usize),
+            CrossNext,
+            StepCard(usize),
+            PassiveBranch(usize),
+            Pause,
+            Play,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct PlaySnap {
+            is_playing: bool,
+            selection_version: u32,
+            active_effect_span: Option<Span>,
+            active_step_idx: Option<usize>,
+            active_step_range: (usize, usize),
+            active_passive_bullet: Option<PassiveBulletSelection>,
+        }
+
+        type SelectRunner = Box<dyn FnMut(SelectAction) -> bool>;
+
+        #[derive(Props, Clone)]
+        struct PlayingSelectionHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            snap: Rc<RefCell<PlaySnap>>,
+            runner: Rc<RefCell<Option<SelectRunner>>>,
+        }
+        impl PartialEq for PlayingSelectionHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id && Rc::ptr_eq(&self.steps, &other.steps)
+            }
+        }
+
+        #[component]
+        fn PlayingSelectionHarness(props: PlayingSelectionHarnessProps) -> Element {
+            let is_playing = use_signal(|| true);
+            let selection_version = use_signal(|| 0u32);
+            let active_effect_span = use_signal(|| None::<Span>);
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, 1usize));
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+
+            *props.snap.borrow_mut() = PlaySnap {
+                is_playing: is_playing(),
+                selection_version: selection_version(),
+                active_effect_span: active_effect_span(),
+                active_step_idx: active_step_idx(),
+                active_step_range: active_step_range(),
+                active_passive_bullet: active_passive_bullet(),
+            };
+
+            let steps_cb = Rc::clone(&props.steps);
+            let meta_cb = Rc::clone(&props.meta);
+            let card_id_cb = props.card_id;
+            *props.runner.borrow_mut() = Some(Box::new(move |action| match action {
+                SelectAction::Accordion(tab_idx) => {
+                    let Some(tab) = meta_cb.actionable_tabs.get(tab_idx) else {
+                        return false;
+                    };
+                    apply_effect_accordion_selection(
+                        &steps_cb,
+                        &meta_cb.modal_groups,
+                        card_id_cb,
+                        tab.block_span,
+                        tab.step_start,
+                        tab.step_count,
+                        Some(active_effect_span),
+                        Some(branch_step_filter),
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                        Some(selection_version),
+                    );
+                    true
+                }
+                SelectAction::Recipe(tab_idx) => {
+                    let Some(tab) = meta_cb.actionable_tabs.get(tab_idx) else {
+                        return false;
+                    };
+                    apply_recipe_row_selection(
+                        &steps_cb,
+                        &meta_cb,
+                        card_id_cb,
+                        tab.block_span,
+                        tab.step_start,
+                        tab.step_count,
+                        active_effect_span,
+                        active_step_idx,
+                        active_step_range,
+                        Some(branch_step_filter),
+                        Some(active_passive_bullet),
+                        Some(selection_version),
+                    );
+                    true
+                }
+                SelectAction::CrossNext => apply_cross_effect_step_navigation(
+                    &steps_cb,
+                    &meta_cb.actionable_tabs,
+                    &meta_cb.modal_groups,
+                    card_id_cb,
+                    StepNavDirection::Next,
+                    Some(active_effect_span),
+                    Some(branch_step_filter),
+                    active_passive_bullet,
+                    active_step_idx,
+                    active_step_range,
+                    Some(selection_version),
+                ),
+                SelectAction::StepCard(step_idx) => {
+                    let Some(tab) = meta_cb.actionable_tabs.first() else {
+                        return false;
+                    };
+                    let indices: Rc<[usize]> = Rc::from([step_idx]);
+                    apply_step_card_selection(
+                        (step_idx, 1),
+                        Some(tab.block_span),
+                        true,
+                        &indices,
+                        Some(active_effect_span),
+                        Some(branch_step_filter),
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                        Some(selection_version),
+                    );
+                    true
+                }
+                SelectAction::PassiveBranch(tab_idx) => {
+                    let Some(tab) = meta_cb.actionable_tabs.get(tab_idx) else {
+                        return false;
+                    };
+                    let indices: Rc<[usize]> = Rc::from([]);
+                    apply_passive_branch_selection(
+                        Some(tab.block_span),
+                        Some(0),
+                        card_id_cb,
+                        &indices,
+                        false,
+                        Some(active_effect_span),
+                        Some(branch_step_filter),
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                        Some(selection_version),
+                    );
+                    true
+                }
+                SelectAction::Pause => {
+                    let mut playing = is_playing;
+                    playing.set(false);
+                    true
+                }
+                SelectAction::Play => {
+                    let mut playing = is_playing;
+                    playing.set(true);
+                    true
+                }
+            }));
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    active_passive_bullet: Some(active_passive_bullet),
+                    selection_version: Some(selection_version),
+                }
+            }
+        }
+
+        let snap = Rc::new(RefCell::new(PlaySnap::default()));
+        let runner: Rc<RefCell<Option<SelectRunner>>> = Rc::new(RefCell::new(None));
+        let mut vdom = VirtualDom::new_with_props(
+            PlayingSelectionHarness,
+            PlayingSelectionHarnessProps {
+                card_id,
+                card_name: "Red-Eyes Dark Dragoon".to_string(),
+                card_type,
+                doc: Rc::clone(&doc),
+                gist: Rc::clone(&gist),
+                steps: Rc::clone(&steps),
+                meta: Rc::clone(&meta),
+                snap: Rc::clone(&snap),
+                runner: Rc::clone(&runner),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        assert!(snap.borrow().is_playing);
+        assert_eq!(snap.borrow().selection_version, 0);
+
+        let dispatch = |vdom: &mut VirtualDom,
+                        dom: &mut TestDom,
+                        runner: &Rc<RefCell<Option<SelectRunner>>>,
+                        action: SelectAction|
+         -> bool {
+            let mut applied = false;
+            vdom.in_scope(ScopeId::ROOT, || {
+                applied = (runner.borrow_mut().as_mut().unwrap())(action);
+            });
+            vdom.render_immediate(dom);
+            applied
+        };
+
+        // Selecting another effect via the accordion while playing keeps playback running and
+        // bumps selection_version so the loop re-resolves stops for the new effect.
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::Accordion(1)
+        ));
+        {
+            let st = snap.borrow().clone();
+            assert!(st.is_playing, "accordion selection must not pause playback");
+            assert_eq!(st.selection_version, 1);
+            assert_eq!(
+                st.active_effect_span,
+                Some(meta.actionable_tabs[1].block_span)
+            );
+        }
+        // Re-selecting the same effect is a no-op and must not restart playback.
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::Accordion(1)
+        ));
+        assert_eq!(snap.borrow().selection_version, 1);
+
+        // Recipe-row selection follows the same contract.
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::Recipe(0)
+        ));
+        {
+            let st = snap.borrow().clone();
+            assert!(
+                st.is_playing,
+                "recipe-row selection must not pause playback"
+            );
+            assert_eq!(st.selection_version, 2);
+            assert_eq!(
+                st.active_effect_span,
+                Some(meta.actionable_tabs[0].block_span)
+            );
+        }
+
+        // Cross-effect navigation (◀ Prev / Next ▶) keeps playback running and notifies playback.
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::CrossNext
+        ));
+        let after_cross = snap.borrow().clone();
+        assert!(
+            after_cross.is_playing,
+            "cross-effect step navigation must not pause playback"
+        );
+        assert!(after_cross.selection_version >= 3);
+
+        // Step-card click keeps playback running and bumps selection_version when selection changes.
+        let before_step = snap.borrow().clone();
+        let other_step_idx = if before_step.active_step_idx == Some(steps.len() - 1) {
+            0
+        } else {
+            steps.len() - 1
+        };
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::StepCard(other_step_idx)
+        ));
+        {
+            let st = snap.borrow().clone();
+            assert!(st.is_playing, "step-card click must not pause playback");
+            assert_eq!(st.selection_version, before_step.selection_version + 1);
+            assert_eq!(st.active_step_idx, Some(other_step_idx));
+        }
+
+        // Passive modal branch click keeps playback running and bumps selection_version.
+        let before_passive = snap.borrow().clone();
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::PassiveBranch(1)
+        ));
+        {
+            let st = snap.borrow().clone();
+            assert!(
+                st.is_playing,
+                "passive branch selection must not pause playback"
+            );
+            assert_eq!(st.selection_version, before_passive.selection_version + 1);
+            assert_eq!(
+                st.active_passive_bullet,
+                Some((card_id, meta.actionable_tabs[1].block_span, 0))
+            );
+        }
+
+        // Explicit Pause stops playback; further selections must not resume it, and only explicit
+        // Play toggles playback back on.
+        assert!(dispatch(&mut vdom, &mut dom, &runner, SelectAction::Pause));
+        assert!(!snap.borrow().is_playing);
+        let before_paused_select = snap.borrow().selection_version;
+        assert!(dispatch(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            SelectAction::Accordion(0)
+        ));
+        {
+            let st = snap.borrow().clone();
+            assert!(
+                !st.is_playing,
+                "selection while explicitly paused must keep playback paused"
+            );
+            assert!(st.selection_version > before_paused_select);
+        }
+        assert!(dispatch(&mut vdom, &mut dom, &runner, SelectAction::Play));
+        assert!(snap.borrow().is_playing);
+    }
+
+    #[test]
+    fn play_pause_remains_actionable_and_stops_residual_motion_on_passive_and_zero_stop_scopes() {
+        use crate::components::card_dossier::apply_recipe_row_selection;
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::{ScopeId, VirtualDom};
+        use std::cell::RefCell;
+
+        #[derive(Clone, Copy, Debug)]
+        enum PlayAction {
+            Toggle,
+            SelectRecipe(usize),
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct PlayScopeSnap {
+            is_playing: bool,
+            active_effect_span: Option<Span>,
+            active_step_idx: Option<usize>,
+            active_step_range: (usize, usize),
+            last_stops_len: usize,
+        }
+
+        type PlayRunner = Box<dyn FnMut(PlayAction)>;
+
+        #[derive(Props, Clone)]
+        struct PassivePlayHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_step_idx: Option<usize>,
+            initial_step_range: (usize, usize),
+            snap: Rc<RefCell<PlayScopeSnap>>,
+            runner: Rc<RefCell<Option<PlayRunner>>>,
+        }
+        impl PartialEq for PassivePlayHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id
+            }
+        }
+
+        #[component]
+        fn PassivePlayHarness(props: PassivePlayHarnessProps) -> Element {
+            let is_playing = use_signal(|| true);
+            let active_effect_span = use_signal(|| None::<Span>);
+            let active_step_idx = use_signal(|| props.initial_step_idx);
+            let active_step_range = use_signal(|| props.initial_step_range);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+
+            let previous_stops = props.snap.borrow().last_stops_len;
+            *props.snap.borrow_mut() = PlayScopeSnap {
+                is_playing: is_playing(),
+                active_effect_span: active_effect_span(),
+                active_step_idx: active_step_idx(),
+                active_step_range: active_step_range(),
+                last_stops_len: previous_stops,
+            };
+
+            let steps_cb = Rc::clone(&props.steps);
+            let meta_cb = Rc::clone(&props.meta);
+            let card_id_cb = props.card_id;
+            let snap_cb = Rc::clone(&props.snap);
+            *props.runner.borrow_mut() = Some(Box::new(move |action| match action {
+                PlayAction::SelectRecipe(tab_idx) => {
+                    let Some(tab) = meta_cb.actionable_tabs.get(tab_idx) else {
+                        return;
+                    };
+                    apply_recipe_row_selection(
+                        &steps_cb,
+                        &meta_cb,
+                        card_id_cb,
+                        tab.block_span,
+                        tab.step_start,
+                        tab.step_count,
+                        active_effect_span,
+                        active_step_idx,
+                        active_step_range,
+                        Some(branch_step_filter),
+                        Some(active_passive_bullet),
+                        None,
+                    );
+                }
+                PlayAction::Toggle => {
+                    let scope = resolve_playthrough_scope(
+                        &steps_cb,
+                        &meta_cb.actionable_tabs,
+                        &meta_cb.modal_groups,
+                        *active_effect_span.peek(),
+                        *active_step_range.peek(),
+                        *active_step_idx.peek(),
+                    );
+                    let active_tab_span = scope
+                        .active_tab_idx
+                        .and_then(|i| meta_cb.actionable_tabs.get(i))
+                        .map(|t| t.block_span);
+                    snap_cb.borrow_mut().last_stops_len = scope.visible_stops.len();
+                    toggle_board_playback(
+                        is_playing,
+                        &scope.visible_stops,
+                        card_id_cb,
+                        active_tab_span,
+                        meta_cb.actionable_tabs.len() >= 2,
+                        &scope.visible_step_indices,
+                        Some(active_effect_span),
+                        Some(branch_step_filter),
+                        active_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                    );
+                }
+            }));
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    active_passive_bullet: Some(active_passive_bullet),
+                }
+            }
+        }
+
+        let is_disabled = |dom_ref: &TestDom, id: usize| {
+            matches!(dom_ref.attr(id, "disabled"), Some("true" | ""))
+        };
+        let has_motion_active_class = |dom_ref: &TestDom, svg_id: usize| {
+            dom_ref
+                .attr(svg_id, "class")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|tok| tok == "duel-board-motion-active")
+        };
+        let assert_animations_active_smil = |dom_ref: &TestDom, label: &str| {
+            for tag in ["animate", "animateMotion", "animateTransform", "set"] {
+                for id in dom_ref.find_by_tag(0, tag) {
+                    assert_eq!(
+                        dom_ref.attr(id, "fill"),
+                        Some("freeze"),
+                        "{label}: <{tag}> must keep freeze fill"
+                    );
+                    assert_eq!(
+                        dom_ref.attr(id, "repeatCount"),
+                        Some("indefinite"),
+                        "{label}: paused/playing board <{tag}> must keep looping indefinitely"
+                    );
+                    assert_ne!(
+                        dom_ref.attr(id, "begin"),
+                        Some("-10s"),
+                        "{label}: paused/playing board <{tag}> must not start past its end"
+                    );
+                }
+            }
+        };
+
+        // 1. Red-Eyes Dark Dragoon passive continuous rows (zero visible stops) must keep
+        //    Play/Pause enabled and let Pause clear residual CSS/SMIL motion + Play resume it.
+        {
+            let card_id = 37818794u32;
+            let card_type = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let name = "Red-Eyes Dark Dragoon";
+            let desc = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc = Rc::new(doc);
+            let gist = Rc::new(gist);
+            let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = Rc::new(resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(card_type),
+                None,
+            ));
+            let passive_tab_idx = meta
+                .actionable_tabs
+                .iter()
+                .position(ActionableEffectTab::is_passive)
+                .expect("Dragoon must expose at least one passive continuous effect row");
+            let passive_span = meta.actionable_tabs[passive_tab_idx].block_span;
+            let snap = Rc::new(RefCell::new(PlayScopeSnap::default()));
+            let runner: Rc<RefCell<Option<PlayRunner>>> = Rc::new(RefCell::new(None));
+            let mut vdom = VirtualDom::new_with_props(
+                PassivePlayHarness,
+                PassivePlayHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: Rc::clone(&doc),
+                    gist: Rc::clone(&gist),
+                    steps: Rc::clone(&steps),
+                    meta: Rc::clone(&meta),
+                    initial_step_idx: if steps.is_empty() { None } else { Some(0) },
+                    initial_step_range: if steps.is_empty() { (0, 0) } else { (0, 1) },
+                    snap: Rc::clone(&snap),
+                    runner: Rc::clone(&runner),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let dispatch = |vdom: &mut VirtualDom, dom: &mut TestDom, action: PlayAction| {
+                vdom.in_scope(ScopeId::ROOT, || {
+                    (runner.borrow_mut().as_mut().unwrap())(action);
+                });
+                vdom.render_immediate(dom);
+            };
+            dispatch(
+                &mut vdom,
+                &mut dom,
+                PlayAction::SelectRecipe(passive_tab_idx),
+            );
+            assert_eq!(snap.borrow().active_effect_span, Some(passive_span));
+            assert!(snap.borrow().is_playing);
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(
+                !is_disabled(&dom, play_btn),
+                "Dragoon passive row: Play/Pause must be enabled while playing"
+            );
+            assert_eq!(dom.node_text(play_btn), "⏸ Pause");
+            let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+            assert!(has_motion_active_class(&dom, svg_id));
+
+            dispatch(&mut vdom, &mut dom, PlayAction::Toggle);
+            assert!(!snap.borrow().is_playing, "Pause must clear is_playing");
+            assert_eq!(
+                snap.borrow().active_effect_span,
+                Some(passive_span),
+                "Pausing a passive row must preserve the selected effect"
+            );
+            assert_eq!(
+                snap.borrow().last_stops_len,
+                0,
+                "Dragoon passive row is a zero-stop scope"
+            );
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(
+                !is_disabled(&dom, play_btn),
+                "Dragoon passive row: Play/Pause must stay enabled after Pause"
+            );
+            assert_eq!(dom.node_text(play_btn), "▶ Play Steps");
+            let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+            assert!(
+                has_motion_active_class(&dom, svg_id),
+                "Pause must keep .duel-board-motion-active so board animations stay active"
+            );
+            assert_animations_active_smil(&dom, "Dragoon passive row paused");
+
+            dispatch(&mut vdom, &mut dom, PlayAction::Toggle);
+            assert!(
+                snap.borrow().is_playing,
+                "Play must resume passive scope playback"
+            );
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(!is_disabled(&dom, play_btn));
+            assert_eq!(dom.node_text(play_btn), "⏸ Pause");
+            let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+            assert!(has_motion_active_class(&dom, svg_id));
+        }
+
+        // 2. Blue-Eyes White Dragon (89631139): passive/normal board must also allow explicit
+        //    Pause/Play without a disabled control lying about playback state.
+        {
+            let card_id = 89631139u32;
+            let card_type = CardType::MONSTER | CardType::NORMAL;
+            let name = "Blue-Eyes White Dragon";
+            let desc = "This legendary dragon is a powerful engine of destruction. Virtually invincible, very few have faced this awesome creature and lived to tell the tale.";
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc = Rc::new(doc);
+            let gist = Rc::new(gist);
+            let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = Rc::new(resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(card_type),
+                None,
+            ));
+            let snap = Rc::new(RefCell::new(PlayScopeSnap::default()));
+            let runner: Rc<RefCell<Option<PlayRunner>>> = Rc::new(RefCell::new(None));
+            let mut vdom = VirtualDom::new_with_props(
+                PassivePlayHarness,
+                PassivePlayHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: Rc::clone(&doc),
+                    gist: Rc::clone(&gist),
+                    steps: Rc::clone(&steps),
+                    meta: Rc::clone(&meta),
+                    initial_step_idx: if steps.is_empty() { None } else { Some(0) },
+                    initial_step_range: if steps.is_empty() { (0, 0) } else { (0, 1) },
+                    snap: Rc::clone(&snap),
+                    runner: Rc::clone(&runner),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let dispatch = |vdom: &mut VirtualDom, dom: &mut TestDom, action: PlayAction| {
+                vdom.in_scope(ScopeId::ROOT, || {
+                    (runner.borrow_mut().as_mut().unwrap())(action);
+                });
+                vdom.render_immediate(dom);
+            };
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(
+                !is_disabled(&dom, play_btn),
+                "Blue-Eyes 89631139: Play/Pause must be enabled while playing"
+            );
+            assert_eq!(dom.node_text(play_btn), "⏸ Pause");
+
+            dispatch(&mut vdom, &mut dom, PlayAction::Toggle);
+            assert!(
+                !snap.borrow().is_playing,
+                "Blue-Eyes Pause must stop playback"
+            );
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(
+                !is_disabled(&dom, play_btn),
+                "Blue-Eyes 89631139: Play/Pause must stay enabled after Pause"
+            );
+            assert_eq!(dom.node_text(play_btn), "▶ Play Steps");
+            let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+            assert!(
+                has_motion_active_class(&dom, svg_id),
+                "Blue-Eyes Pause must keep board animations active"
+            );
+            assert_animations_active_smil(&dom, "Blue-Eyes paused");
+
+            dispatch(&mut vdom, &mut dom, PlayAction::Toggle);
+            assert!(
+                snap.borrow().is_playing,
+                "Blue-Eyes Play must resume playback"
+            );
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(!is_disabled(&dom, play_btn));
+            assert_eq!(dom.node_text(play_btn), "⏸ Pause");
+            let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+            assert!(has_motion_active_class(&dom, svg_id));
         }
     }
 }

@@ -189,4 +189,38 @@
   gap: 0.65rem;
   flex-wrap: wrap;
   margin-top: 0.25rem;
+
+  & .app-loader-error-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    height: 2.25rem;
+    min-height: 2.25rem;
+    margin: 0;
+    padding: 0.5rem 0.95rem;
+    border-radius: 8px;
+    appearance: none;
+    -webkit-appearance: none;
+    font-family: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    line-height: 1.25;
+    white-space: nowrap;
+    text-decoration: none;
+  }
+
+  & .app-loader-error-secondary {
+    background: rgba(30, 41, 59, 0.75);
+    color: var(--text-secondary);
+    border: 1px solid rgba(71, 85, 105, 0.6);
+    transition: all 0.15s ease;
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        background: rgba(51, 65, 85, 0.8);
+        color: #fff;
+      }
+    }
+  }
 }

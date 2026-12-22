@@ -274,6 +274,8 @@ a.overlay-close-btn {
   padding: var(--badge-pad-y) 0.58rem;
   border-radius: 999px;
   line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .brand-sub {
@@ -2793,24 +2795,31 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
     visibility 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.mdm-tile-art-wrap[data-artwork-state="loading"]::before,
-.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not(
-  [data-artwork-state="fallback"]
-):not([data-artwork-state="placeholder"]):has(
-  > img[data-artwork-url]:not([data-artwork-url=""])
-)::before {
+.mdm-tile-art-wrap[data-artwork-visible="false"]::before,
+.mdm-tile-art-wrap[data-artwork-visible="false"]::after {
+  opacity: 0;
+  visibility: hidden;
+  animation: none;
+}
+
+.mdm-tile-art-wrap[data-artwork-visible="true"][data-artwork-state="loading"]::before,
+.mdm-tile-art-wrap[data-artwork-visible="true"]:not(
+  [data-artwork-state="loaded"]
+):not([data-artwork-state="fallback"]):not(
+  [data-artwork-state="placeholder"]
+):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before {
   opacity: 1;
   visibility: visible;
   transition: none;
   animation: ygo-art-shimmer-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
-.mdm-tile-art-wrap[data-artwork-state="loading"]::after,
-.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not(
-  [data-artwork-state="fallback"]
-):not([data-artwork-state="placeholder"]):has(
-  > img[data-artwork-url]:not([data-artwork-url=""])
-)::after {
+.mdm-tile-art-wrap[data-artwork-visible="true"][data-artwork-state="loading"]::after,
+.mdm-tile-art-wrap[data-artwork-visible="true"]:not(
+  [data-artwork-state="loaded"]
+):not([data-artwork-state="fallback"]):not(
+  [data-artwork-state="placeholder"]
+):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after {
   opacity: 1;
   visibility: visible;
   transition: none;
@@ -2863,7 +2872,10 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   .card-list-thumb,
   .req-pill-thumb,
   .ygo-card-artwork-image,
-  .ygo-card-artwork-loading-overlay,
+  .ygo-card-artwork-loading-overlay {
+    transition-duration: 0.01ms !important;
+  }
+
   .mdm-tile-art-wrap::before,
   .mdm-tile-art-wrap::after {
     transition-duration: 0.01ms !important;
@@ -4544,6 +4556,113 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 .duel-or-feeder-path {
   animation: duel-or-feeder-march 1.15s linear infinite;
 }
+
+/* Resting Duel Board routes pause living animations until playback is active. */
+.duel-anim-coin-flip,
+.duel-anim-die-tumble,
+.duel-anim-sunburst-spin,
+.duel-anim-clock-sweep,
+.duel-anim-shield-pulse,
+.duel-anim-delta-pulse,
+.duel-anim-mirror-shimmer,
+.duel-anim-countdown-ring,
+.duel-anim-card-flip-x,
+.duel-anim-flip-front,
+.duel-anim-flip-back,
+.duel-anim-target-lock,
+.duel-anim-nontarget-pulse,
+.duel-anim-surge-pop,
+.duel-anim-chain-snap,
+.duel-anim-column-beam,
+.duel-anim-tuner-spin,
+.duel-anim-dna-wave,
+.duel-anim-reveal-fan,
+.duel-anim-reveal-fan-opp,
+.duel-anim-shatter-burst,
+.duel-anim-rift-spin,
+.duel-anim-tribute-beam,
+.duel-anim-tribute-beam-opp,
+.duel-anim-flight-flip,
+.duel-anim-boomerang-dash,
+.duel-anim-token-materialize,
+.duel-anim-xyz-stack,
+.duel-anim-summon-vortex,
+.duel-anim-synchro-rings,
+.duel-anim-link-circuit,
+.duel-anim-ritual-flame,
+.duel-anim-equip-tether,
+.duel-anim-deck-riffle,
+.duel-anim-search-scan,
+.duel-anim-column-hop,
+.duel-anim-floodgate-barrier,
+.duel-anim-zone-lock-x,
+.duel-anim-self-lock-pulse,
+.duel-anim-aegis-shimmer,
+.duel-anim-aegis-prism,
+.duel-anim-intercept-flash,
+.duel-anim-redirect-stream,
+.duel-anim-unrespondable-wave,
+.duel-anim-extra-ns-halo,
+.duel-anim-fasttrack-bolt,
+.duel-anim-origin-beacon,
+.duel-or-feeder-path {
+  animation-play-state: paused;
+}
+
+.duel-board-motion-active .duel-anim-coin-flip,
+.duel-board-motion-active .duel-anim-die-tumble,
+.duel-board-motion-active .duel-anim-sunburst-spin,
+.duel-board-motion-active .duel-anim-clock-sweep,
+.duel-board-motion-active .duel-anim-shield-pulse,
+.duel-board-motion-active .duel-anim-delta-pulse,
+.duel-board-motion-active .duel-anim-mirror-shimmer,
+.duel-board-motion-active .duel-anim-countdown-ring,
+.duel-board-motion-active .duel-anim-card-flip-x,
+.duel-board-motion-active .duel-anim-flip-front,
+.duel-board-motion-active .duel-anim-flip-back,
+.duel-board-motion-active .duel-anim-target-lock,
+.duel-board-motion-active .duel-anim-nontarget-pulse,
+.duel-board-motion-active .duel-anim-surge-pop,
+.duel-board-motion-active .duel-anim-chain-snap,
+.duel-board-motion-active .duel-anim-column-beam,
+.duel-board-motion-active .duel-anim-tuner-spin,
+.duel-board-motion-active .duel-anim-dna-wave,
+.duel-board-motion-active .duel-anim-reveal-fan,
+.duel-board-motion-active .duel-anim-reveal-fan-opp,
+.duel-board-motion-active .duel-anim-shatter-burst,
+.duel-board-motion-active .duel-anim-rift-spin,
+.duel-board-motion-active .duel-anim-tribute-beam,
+.duel-board-motion-active .duel-anim-tribute-beam-opp,
+.duel-board-motion-active .duel-anim-flight-flip,
+.duel-board-motion-active .duel-anim-boomerang-dash,
+.duel-board-motion-active .duel-anim-token-materialize,
+.duel-board-motion-active .duel-anim-xyz-stack,
+.duel-board-motion-active .duel-anim-summon-vortex,
+.duel-board-motion-active .duel-anim-synchro-rings,
+.duel-board-motion-active .duel-anim-link-circuit,
+.duel-board-motion-active .duel-anim-ritual-flame,
+.duel-board-motion-active .duel-anim-equip-tether,
+.duel-board-motion-active .duel-anim-deck-riffle,
+.duel-board-motion-active .duel-anim-search-scan,
+.duel-board-motion-active .duel-anim-column-hop,
+.duel-board-motion-active .duel-anim-floodgate-barrier,
+.duel-board-motion-active .duel-anim-zone-lock-x,
+.duel-board-motion-active .duel-anim-self-lock-pulse,
+.duel-board-motion-active .duel-anim-aegis-shimmer,
+.duel-board-motion-active .duel-anim-aegis-prism,
+.duel-board-motion-active .duel-anim-intercept-flash,
+.duel-board-motion-active .duel-anim-redirect-stream,
+.duel-board-motion-active .duel-anim-unrespondable-wave,
+.duel-board-motion-active .duel-anim-extra-ns-halo,
+.duel-board-motion-active .duel-anim-fasttrack-bolt,
+.duel-board-motion-active .duel-anim-origin-beacon,
+.duel-board-motion-active .duel-or-feeder-path {
+  animation-play-state: running;
+}
+
+/* Duel Board resting CSS motion is already paused by the base rules above.
+   Reduced-motion deliberately keeps the fully-paused resting state (0 running
+   animations) while allowing user-initiated active playback to animate. */
 
 @keyframes duel-coin-flip {
   0%,
@@ -9707,6 +9826,12 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   }
 }
 
+@media (max-width: 1120px) {
+  .db-count-pill {
+    display: none;
+  }
+}
+
 @media (max-width: 680px) {
   .db-count-pill {
     display: none;
@@ -14028,20 +14153,21 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
 .ndiag-flow-anim {
   stroke-dasharray: 5 4;
   animation: ndiag-dash-flow 1.35s linear infinite;
+  animation-play-state: paused;
 }
 
 .ndiag-pulse-ok {
   transform-box: fill-box;
   transform-origin: center;
   animation: ndiag-pulse-soft 2.2s ease-in-out infinite;
+  animation-play-state: paused;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ndiag-flow-anim,
-  .ndiag-pulse-ok {
-    animation: none;
-  }
+.duel-board-motion-active .ndiag-flow-anim,
+.duel-board-motion-active .ndiag-pulse-ok {
+  animation-play-state: running;
 }
+
 
 .bootcamp-ndiag-controls {
   display: flex;

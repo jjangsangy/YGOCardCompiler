@@ -37,7 +37,7 @@
 - **Archetype Explorer** — Browse all **730 archetypes and card series** with interactive member and support card grids.
 - **Vector SVG Card Renderer & Custom Card Studio** — Renders high-resolution Series-10 vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) with `yugilife` color-grading across every frame type (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap). Draft or tweak custom card text in real time with instant PSCT breakdown and 2D board previews.
 - **Duelist Bootcamp** — Guided interactive learning hub organized into **6 modules** (*Anatomy*, *Chains & Timing*, *Board & Phases*, *Extra Deck & Pendulum*, *Rulings & Limits*, and *Glossary*) with **38 visual lessons** and **140 searchable glossary terms**.
-- **Keyboard-First Navigation & Offline Caching** — Global shortcuts (`/`, `?`, `Esc`), 2D grid navigation, workspace tab switching, board playback controls, Service Worker artwork caching, and IndexedDB binary snapshot storage.
+- **Keyboard-First Navigation & Offline Caching** — Global shortcuts (`/`, `?`, `Esc`), 2D grid navigation, workspace tab switching, board playback controls, release-aware Service Worker Cache Storage for the shell, data, WASM, static assets, Home themes, and full offline Bootcamp, browser HTTP-cached YGOPro artwork with placeholder fallback, and a legacy IndexedDB fallback bridge.
 
 ## Visual Tour
 
@@ -92,7 +92,7 @@ YGOCardCompiler/
 │   ├── ygo-psct-wasm/    # Dioxus 0.7 WebAssembly UI application & client-side router
 │   ├── sync-assets/      # CLI builder for BabelCDB/strings.conf ingestion, popularity ranks & parser gates
 │   └── oracle-report/    # 32-bit CDB & Lua 5.4 AST oracle compliance evaluator and HTML dashboard CLI
-├── web/                  # Vite 5 + TypeScript 5.6 shell, Service Worker artwork cache & IndexedDB bridge
+├── web/                  # Vite 5 + TypeScript 5.6 shell, generated Service Worker Cache Storage & browser-cached artwork
 └── tests/                # Core unit, archetype, gist, golden ruling, visual similarity & oracle corpus tests
 ```
 
@@ -101,7 +101,7 @@ YGOCardCompiler/
 | Layer | Technologies |
 | --- | --- |
 | **Compiler & Core** | Rust `1.100.1`, `logos`, `winnow`, `aho-corasick`, `rapidfuzz`, `bincode`, `bitflags` |
-| **Frontend & WASM** | Dioxus `0.7.10`, `wasm-bindgen`, `wasm-opt` (`-Oz` + Brotli), Vite `5.4`, TypeScript `5.6`, Bun |
+| **Frontend & WASM** | Dioxus `0.7.10`, `wasm-bindgen`, `wasm-opt` (`-Oz`), Zstandard WASM sidecar, Vite `5.4`, TypeScript `5.6`, Bun |
 | **Verification & Tooling** | `oracle-report`, `full_moon` (Lua 5.4 AST), `cargo-nextest`, `insta`, `proptest`, Biome `2.5.15` |
 | **Data & Deployment** | ProjectIgnis (`BabelCDB`, `Distribution`, `DeltaBagooska`, `CardScripts`), GitHub Actions → GitHub Pages (`ygocardcompiler.site`) |
 
@@ -168,7 +168,11 @@ Open `http://localhost:8080` in your browser. To produce a full static productio
 cd web
 bun run licenses:wasm
 bun run build
+bun run pwa:check
+bun run preview
 ```
+
+The Vite dev server (`bun run dev`) serves a self-unregistering `/sw.js` stub; the generated Service Worker, release catalog, and offline caching take effect in the production build (`web/dist`) served by preview/GitHub Pages.
 
 ### 3. Run Tests & Quality Checks
 
@@ -178,6 +182,9 @@ cargo nextest run --workspace --cargo-quiet --status-level fail --final-status-l
 
 # Frontend test suite
 bun test web/tests/
+
+# PWA dist gate (requires a prior web build)
+(cd web && bun run pwa:check)
 
 # Full pre-commit gate (formatting, native & wasm32 Clippy, Biome, TypeScript)
 cargo fmt --all -- --check

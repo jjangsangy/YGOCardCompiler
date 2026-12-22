@@ -1,0 +1,311 @@
+/* PWA status, install/update affordances, and offline media fallbacks */
+
+.topbar-pwa-slot {
+  grid-area: pwa;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  /* Always keep the complete PWA cluster at its intrinsic width; never shrink
+     below the controls or wrap notices internally inside a row. */
+  min-width: max-content;
+}
+
+.pwa-experience {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  gap: var(--action-gap, 0.3rem);
+  max-width: 100%;
+  pointer-events: auto;
+}
+
+.pwa-pill,
+.pwa-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 0.3rem;
+  height: var(--topbar-control-height, 2rem);
+  min-height: var(--topbar-control-height, 2rem);
+  padding: 0 var(--topbar-control-padding-x, 0.62rem);
+  border-radius: 8px;
+  border: 1px solid rgba(71, 85, 105, 0.68);
+  background: rgba(15, 23, 42, 0.82);
+  color: var(--text-secondary);
+  font-size: var(--topbar-control-font-size, 0.75rem);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pwa-action-btn {
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.pwa-action-btn[hidden],
+.pwa-pill[hidden] {
+  display: none !important;
+}
+
+.pwa-action-btn:hover,
+.pwa-action-btn:focus-visible {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(129, 140, 248, 0.72);
+  color: #fff;
+}
+
+.pwa-label-full {
+  display: none;
+}
+
+.pwa-label-compact {
+  display: inline;
+}
+
+.pwa-connection-pill {
+  gap: 0.36rem;
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(6, 78, 59, 0.55);
+  color: #a7f3d0;
+}
+
+.pwa-connection-pill .pwa-status-dot {
+  width: 0.52rem;
+  height: 0.52rem;
+  border-radius: 999px;
+  background: #34d399;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.22);
+  flex-shrink: 0;
+}
+
+.pwa-connection-pill[data-connection="offline"] {
+  border-color: rgba(248, 113, 113, 0.72);
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.72);
+}
+
+.pwa-connection-pill[data-connection="offline"] .pwa-status-dot {
+  background: #f87171;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.25);
+}
+
+.pwa-update-btn,
+.pwa-data-btn {
+  border-color: rgba(129, 140, 248, 0.68);
+  color: #e0e7ff;
+  background: rgba(49, 46, 129, 0.84);
+}
+
+.pwa-install-btn {
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #bae6fd;
+  background: rgba(12, 74, 110, 0.78);
+}
+
+.pwa-storage-pill {
+  border-color: rgba(248, 113, 113, 0.62);
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.78);
+}
+
+/* Compact nav actions to icon-only when the topbar also hosts PWA controls
+   and the 3-column brand/search/PWA/actions row would otherwise squeeze the
+   PWA slot to zero width or push actions past the viewport (tablet/landscape). */
+@media (max-width: 1360px) {
+  .topbar:has(.topbar-pwa-slot)
+    .topbar-actions
+    .tab-btn:not(.shortcuts-help-btn) {
+    font-size: 0;
+    gap: 0;
+    width: var(--topbar-control-height, 2rem);
+    min-width: var(--topbar-control-height, 2rem);
+    padding: 0;
+  }
+
+  .topbar:has(.topbar-pwa-slot)
+    .topbar-actions
+    .shortcuts-help-btn {
+    width: var(--topbar-control-height, 2rem);
+    min-width: var(--topbar-control-height, 2rem);
+    padding: 0;
+  }
+
+  .topbar:has(.topbar-pwa-slot)
+    .topbar-actions
+    .tab-btn:not(.shortcuts-help-btn)
+    .topbar-action-icon {
+    width: 1.05rem;
+    height: 1.05rem;
+  }
+}
+
+/* Tablet / compact-phone widths show the connection pill as a square status
+   indicator while preserving its accessible label and title. */
+@media (max-width: 960px) {
+  .pwa-connection-pill {
+    width: var(--topbar-control-height, 2rem);
+    height: var(--topbar-control-height, 2rem);
+    padding: 0;
+    justify-content: center;
+  }
+
+  .pwa-connection-pill #pwa-status-text {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .pwa-experience {
+    gap: var(--action-gap, 0.24rem);
+  }
+
+  .pwa-connection-pill {
+    width: var(--topbar-control-height, 1.85rem);
+    height: var(--topbar-control-height, 1.85rem);
+    padding: 0;
+    justify-content: center;
+  }
+
+  .pwa-connection-pill #pwa-status-text {
+    display: none;
+  }
+
+  .pwa-pill,
+  .pwa-action-btn {
+    padding: 0 var(--topbar-control-padding-x, 0.48rem);
+    font-size: var(--topbar-control-font-size, 0.7rem);
+  }
+}
+
+@media (max-width: 600px) {
+  /* Free topbar space on narrow phones: nav actions collapse to their icons
+     while accessible link text remains in the DOM, leaving room for the
+     compact green/red PWA status and install/update controls. */
+  .topbar:has(.topbar-pwa-slot)
+    .topbar-actions
+    .tab-btn:not(.shortcuts-help-btn) {
+    font-size: 0;
+    gap: 0;
+    padding: 0 var(--topbar-control-padding-x, 0.42rem);
+  }
+
+  .topbar:has(.topbar-pwa-slot)
+    .topbar-actions
+    .tab-btn:not(.shortcuts-help-btn)
+    .topbar-action-icon {
+    width: 1.05rem;
+    height: 1.05rem;
+  }
+
+  .topbar:has(.topbar-pwa-slot) .topbar-actions .shortcuts-help-btn {
+    font-size: var(--topbar-control-font-size, 0.68rem);
+    min-width: var(--topbar-control-height, 1.8rem);
+    padding-inline: var(--topbar-control-padding-x, 0.42rem);
+  }
+}
+
+@media (max-height: 520px) {
+  .pwa-experience {
+    gap: var(--action-gap, 0.24rem);
+  }
+
+  .pwa-connection-pill {
+    width: var(--topbar-control-height, 1.75rem);
+    height: var(--topbar-control-height, 1.75rem);
+    padding: 0;
+    justify-content: center;
+  }
+
+  .pwa-connection-pill #pwa-status-text {
+    display: none;
+  }
+
+  .pwa-pill,
+  .pwa-action-btn {
+    padding: 0 var(--topbar-control-padding-x, 0.4rem);
+    font-size: var(--topbar-control-font-size, 0.7rem);
+  }
+}
+
+@media (max-width: 400px) {
+  .pwa-pill,
+  .pwa-action-btn {
+    padding: 0 var(--topbar-control-padding-x, 0.34rem);
+    font-size: var(--topbar-control-font-size, 0.65rem);
+  }
+
+  .pwa-connection-pill {
+    width: var(--topbar-control-height, 1.7rem);
+    height: var(--topbar-control-height, 1.7rem);
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+/* Narrow landscape: keep PWA controls on a single compact line; the grid
+   places the whole cluster as one unit instead of wrapping notices internally. */
+@media (max-width: 860px) and (max-height: 520px) {
+  .pwa-experience {
+    gap: var(--action-gap, 0.18rem);
+  }
+
+  .pwa-pill,
+  .pwa-action-btn {
+    padding: 0 var(--topbar-control-padding-x, 0.3rem);
+    font-size: var(--topbar-control-font-size, 0.64rem);
+  }
+}
+
+/* Mobile/tablet/compact-desktop controls: the Install control becomes an
+   icon-only button sized and padded like the adjacent compact topbar icon
+   buttons. This extends slightly past the wordmark-hide breakpoint so the
+   921-960px all-notice cluster still fits beside the visible wordmark. Its
+   accessible name stays on the button's aria-label/title. */
+@media (max-width: 960px) {
+  .pwa-action-btn.pwa-install-btn {
+    gap: 0;
+    min-width: var(--topbar-control-height, 2rem);
+    width: var(--topbar-control-height, 2rem);
+    height: var(--topbar-control-height, 2rem);
+    padding: 0;
+    font-size: 0;
+  }
+
+  .pwa-action-btn.pwa-install-btn .pwa-label-full,
+  .pwa-action-btn.pwa-install-btn .pwa-label-compact {
+    display: none;
+  }
+
+  .pwa-action-btn.pwa-install-btn .pwa-install-icon {
+    width: 1.05rem;
+    height: 1.05rem;
+  }
+}
+
+/* Uncached Bootcamp chain artwork falls back to a neutral placeholder glyph
+   while preserving the 52x52 frame so lesson layout never shifts. */
+.bootcamp-chain-art-link[data-art-img-error="true"] {
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.9);
+}
+
+.bootcamp-chain-art-link[data-art-img-error="true"] .bootcamp-chain-art-img {
+  display: none;
+}
+
+.bootcamp-chain-art-link[data-art-img-error="true"]::after {
+  content: "?";
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--text-muted);
+}

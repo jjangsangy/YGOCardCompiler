@@ -2381,7 +2381,7 @@ pub fn CardHoverPreviewView(
     let hover_step_range = use_signal(|| (0usize, 0usize));
     let hover_conjunction = use_signal(|| None::<ConjunctionKind>);
     let hover_query = use_signal(|| None::<ActiveRequirementQuery>);
-    let hover_playing = use_signal(|| false);
+
     let empty_visual_steps = use_hook(|| Rc::<[VisualStep]>::from([]));
 
     let active_hover = hovered_card();
@@ -2460,7 +2460,6 @@ pub fn CardHoverPreviewView(
                                     active_step_range: hover_step_range,
                                     active_conjunction: hover_conjunction,
                                     active_query: hover_query,
-                                    is_playing: hover_playing,
                                     on_toggle_link_marker: move |_| {},
                                     svg_id_prefix: "hover-",
                                     is_hover_preview: true,

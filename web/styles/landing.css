@@ -2,6 +2,7 @@
    Synchronous Route-Boot Guard & HTML-First Home Page (#boot-topbar, #home-landing)
    Strictly system/UI fonts only — zero Series-10 card @font-face downloads on `/`
    ============================================================================ */
+@import "./pwa.css";
 
 html[data-boot="app"] #boot-topbar,
 html[data-boot="app"] #home-landing,
@@ -240,7 +241,6 @@ html[data-home-reveal="ready"] {
     transition:
       opacity 0.85s var(--ease-out-expo),
       transform 0.85s var(--ease-out-expo);
-    will-change: opacity, transform;
   }
 
   & :where([data-reveal="left"]) {
@@ -280,7 +280,6 @@ html[data-home-reveal="ready"] {
 .home-parallax-layer {
   width: 100%;
   transform: translate3d(0, var(--scroll-y, 0px), 0);
-  will-change: transform;
 }
 
 /* Full-Screen Hero Stage */
@@ -320,8 +319,7 @@ html[data-home-reveal="ready"] {
 .home-hero-aurora {
   position: absolute;
   border-radius: 999px;
-  will-change: transform, opacity;
-  animation: home-aurora-drift 11s ease-in-out infinite alternate;
+  animation: home-aurora-drift 11s ease-in-out infinite alternate paused;
   background: radial-gradient(
     ellipse at center,
     var(--aurora-a) 0%,
@@ -364,9 +362,8 @@ html[data-home-reveal="ready"] {
     var(--rail-c) 100%
   );
   box-shadow: 0 0 20px color-mix(in srgb, var(--rail-glow) 68%, transparent);
-  will-change: transform, opacity;
   animation: home-rail-glide var(--rail-dur) linear var(--rail-delay, 0s)
-    infinite;
+    infinite paused;
 
   &.home-hero-rail-1 {
     top: 12%;
@@ -408,9 +405,8 @@ html[data-home-reveal="ready"] {
   border-radius: 12px;
   isolation: isolate;
   filter: drop-shadow(0 24px 36px rgba(0, 0, 0, 0.78));
-  will-change: transform, opacity;
   animation: home-float-card-a var(--float-dur, 11s) ease-in-out infinite
-    alternate;
+    alternate paused;
 
   &::before {
     content: "";
@@ -546,7 +542,7 @@ html[data-home-reveal="ready"] {
     inset: 0;
     border-radius: 50%;
     border: 1.5px solid rgba(52, 211, 153, 0.85);
-    animation: home-dot-pulse 2.4s var(--ease-out-expo) infinite;
+    animation: home-dot-pulse 2.4s var(--ease-out-expo) infinite paused;
   }
 }
 
@@ -700,8 +696,7 @@ html[data-home-reveal="ready"] {
 .home-marquee-track {
   display: flex;
   width: max-content;
-  will-change: transform;
-  animation: home-marquee-scroll 26s linear infinite;
+  animation: home-marquee-scroll 26s linear infinite paused;
 }
 
 .home-marquee-group {
@@ -764,13 +759,11 @@ html[data-home-reveal="ready"] {
 
 .home-hero-levitate {
   width: 100%;
-  will-change: transform;
-  animation: home-hero-levitate 5.5s ease-in-out infinite;
+  animation: home-hero-levitate 5.5s ease-in-out infinite paused;
 }
 
 .home-hero-shot-glow {
-  will-change: transform, opacity;
-  animation: home-hero-glow-breathe 5.5s ease-in-out infinite;
+  animation: home-hero-glow-breathe 5.5s ease-in-out infinite paused;
 }
 
 .home-shot-stage {
@@ -943,6 +936,25 @@ html[data-home-chapters-init="pending"] .home-chapter {
       opacity: 1;
       visibility: visible;
       transform: scale(1);
+    }
+
+    &::before,
+    &::after {
+      opacity: 0;
+      animation: none;
+    }
+  }
+
+  &[data-img-state="fallback"] {
+    background: radial-gradient(
+      ellipse 80% 70% at 50% 45%,
+      rgba(30, 41, 59, 0.72),
+      rgba(11, 16, 30, 0.9)
+    );
+
+    & img {
+      opacity: 0;
+      visibility: hidden;
     }
 
     &::before,
@@ -1428,30 +1440,22 @@ html[data-home-chapters-init="pending"] .home-chapter {
   }
 }
 
-/* Vestibular-safe reduced-motion choreography: eliminates 3D tilt, rapid light rails, and wide horizontal swings while preserving calm, gentle motion */
+/* Reduced motion: decorative infinite animations are fully disabled at rest */
 @media (prefers-reduced-motion: reduce) {
   .home-hero-aurora,
-  .home-eyebrow-dot::after {
+  .home-eyebrow-dot::after,
+  .home-float-card,
+  .home-marquee-track,
+  .home-hero-levitate,
+  .home-hero-shot-glow,
+  .home-shot-fade[data-img-state="loading"]::before,
+  .home-shot-fade[data-img-state="loading"]::after {
     animation: none !important;
   }
 
   .home-hero-rail {
     animation: none !important;
     opacity: 0 !important;
-  }
-
-  .home-hero-levitate {
-    --levitate-y: -9px;
-    animation-duration: 6.8s;
-  }
-
-  .home-marquee-track {
-    animation-duration: 46s;
-  }
-
-  .home-float-card {
-    --float-amp: 0.45;
-    animation-duration: 18s;
   }
 }
 

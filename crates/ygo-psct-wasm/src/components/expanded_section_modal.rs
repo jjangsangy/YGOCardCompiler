@@ -1,4 +1,4 @@
-use crate::app::{Route, WorkspaceTab};
+use crate::app::{AppContext, Route, WorkspaceTab};
 use crate::bridge::{
     focus_and_seed_modal_search_input, focus_input_with_select, focus_modal_grid_tile,
     is_active_element_editable, read_modal_grid_focus_state, restore_expanded_section_dialog_focus,
@@ -300,6 +300,7 @@ pub(crate) fn ExpandedSectionModalView(
 ) -> Element {
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
     let expanded_page_jump = try_use_context::<Signal<Option<ExpandedPageJump>>>();
+    let app_ctx = try_use_context::<AppContext>();
     let pool_metadata_cache = use_hook(|| Rc::new(RefCell::new(MemoizedPoolMetadata::new())));
     let modal_page_meta = use_hook(|| Rc::new(Cell::new((0usize, 1usize, 1usize, false))));
     let dismiss_hover = move || {
@@ -695,6 +696,9 @@ pub(crate) fn ExpandedSectionModalView(
                                 onchange: move |evt| {
                                     if let Some(next_field) = CardSortField::from_code(&evt.value()) {
                                         dismiss_hover();
+                                        if let Some(ctx) = app_ctx {
+                                            ctx.request_popularity_load();
+                                        }
                                         if section_searches.peek().is_pending(section_idx) {
                                             section_searches.write().flush_now(section_idx);
                                         }
@@ -725,6 +729,9 @@ pub(crate) fn ExpandedSectionModalView(
                                 title: "Toggle ascending / descending sort order",
                                 onclick: move |_| {
                                     dismiss_hover();
+                                    if let Some(ctx) = app_ctx {
+                                        ctx.request_popularity_load();
+                                    }
                                     if section_searches.peek().is_pending(section_idx) {
                                         section_searches.write().flush_now(section_idx);
                                     }

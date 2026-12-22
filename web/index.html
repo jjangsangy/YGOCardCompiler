@@ -49,6 +49,11 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="YGO Card Compiler" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="format-detection" content="telephone=no" />
   <link rel="manifest" href="/site.webmanifest" />
   <script>
     (() => {
@@ -75,6 +80,34 @@
       ];
       if (isHome) {
         const storageKey = "ygo:home-theme";
+        const cachedKey = "ygo:home-theme-cached";
+        const cacheReleaseKey = "ygo:home-theme-cache-release";
+        const isOffline =
+          typeof navigator !== "undefined" && navigator.onLine === false;
+        let cachedSlugs = [];
+        try {
+          let currentRelease = "";
+          const releaseMeta =
+            typeof document !== "undefined" &&
+            typeof document.querySelector === "function"
+              ? document.querySelector('meta[name="ygo-pwa-release"]')
+              : null;
+          if (releaseMeta && typeof releaseMeta.getAttribute === "function") {
+            currentRelease = (releaseMeta.getAttribute("content") || "").trim();
+          }
+          const cachedRelease = (
+            localStorage.getItem(cacheReleaseKey) || ""
+          ).trim();
+          if (currentRelease && cachedRelease === currentRelease) {
+            cachedSlugs = (localStorage.getItem(cachedKey) || "")
+              .split(",")
+              .map((value) => value.trim())
+              .filter(Boolean);
+          }
+        } catch {}
+        const cachedThemes = themes.filter(([slug]) =>
+          cachedSlugs.includes(slug),
+        );
         let chosen = null;
         try {
           const requested = new URLSearchParams(location.search)
@@ -82,24 +115,48 @@
             ?.trim()
             .toLowerCase();
           if (requested) {
-            chosen = themes.find(([slug]) => slug === requested) ?? null;
+            const match = themes.find(([slug]) => slug === requested) ?? null;
+            if (
+              match &&
+              (!isOffline ||
+                cachedThemes.length === 0 ||
+                cachedSlugs.includes(match[0]))
+            ) {
+              chosen = match;
+            }
           }
         } catch {}
         if (!chosen) {
           let prev = "";
           try {
-            prev = sessionStorage.getItem(storageKey) || "";
+            prev =
+              sessionStorage.getItem(storageKey) ||
+              localStorage.getItem(storageKey) ||
+              "";
           } catch {}
-          const pool =
-            themes.length > 1 && prev
-              ? themes.filter(([slug]) => slug !== prev)
-              : themes;
-          chosen = pool[Math.floor(Math.random() * pool.length)] || themes[0];
+          if (isOffline) {
+            if (cachedThemes.length > 0) {
+              chosen =
+                cachedThemes.find(([slug]) => slug === prev) ||
+                cachedThemes[0];
+            } else {
+              chosen =
+                themes.find(([slug]) => slug === prev) || themes[0];
+            }
+          }
+          if (!chosen) {
+            const pool =
+              themes.length > 1 && prev
+                ? themes.filter(([slug]) => slug !== prev)
+                : themes;
+            chosen = pool[Math.floor(Math.random() * pool.length)] || themes[0];
+          }
         }
         const [slug, base] = chosen;
         document.documentElement.dataset.homeTheme = slug;
         try {
           sessionStorage.setItem(storageKey, slug);
+          localStorage.setItem(storageKey, slug);
         } catch {}
         const applyPicture = (picture) => {
           const stem = picture?.getAttribute("data-home-stem");
@@ -195,11 +252,15 @@
           <button
             type="button"
             id="app-loader-retry-btn"
-            class="primary-btn"
+            class="primary-btn app-loader-error-action"
           >
             Retry
           </button>
-          <a href="/" id="app-loader-home-link" class="filter-chip">
+          <a
+            href="/"
+            id="app-loader-home-link"
+            class="app-loader-error-action app-loader-error-secondary"
+          >
             Back to Home
           </a>
         </div>
@@ -208,6 +269,10 @@
   </div>
   <script>
     (() => {
+      const FRIENDLY_BOOT_ERRORS = new Set([
+        "Please check your connection and try again.",
+        "Failed to load the app. Please refresh or click Retry.",
+      ]);
       const showBootError = (msg) => {
         const loader = document.getElementById("app-loader");
         const stage = document.getElementById("app-loader-progress-stage");
@@ -219,13 +284,125 @@
         }
         if (stage) stage.hidden = true;
         if (errBox) errBox.hidden = false;
-        if (errMsg && msg) errMsg.textContent = msg;
+        if (errMsg) {
+          errMsg.textContent =
+            typeof msg === "string" && FRIENDLY_BOOT_ERRORS.has(msg)
+              ? msg
+              : "Failed to load the app. Please refresh or click Retry.";
+        }
+      };
+      const MODULE_RECOVERY_KEY = "ygo:pwa-module-recovery";
+      const BOOT_RELOAD_PARAM = "__ygo_reload";
+      const buildFreshBootUrl = () => {
+        try {
+          if (typeof URL === "function" && window.location.href) {
+            const url = new URL(window.location.href);
+            url.searchParams.set(BOOT_RELOAD_PARAM, String(Date.now()));
+            return url.href;
+          }
+        } catch {
+          // Fall through to string-based cache-busting below.
+        }
+        const href = String(window.location.href || "");
+        if (!href) return href;
+        const hashIndex = href.indexOf("#");
+        const base = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+        const hash = hashIndex >= 0 ? href.slice(hashIndex) : "";
+        const separator = base.indexOf("?") >= 0 ? "&" : "?";
+        return `${base}${separator}${BOOT_RELOAD_PARAM}=${Date.now()}${hash}`;
+      };
+      const reloadFreshBoot = () => {
+        const next = buildFreshBootUrl();
+        try {
+          if (typeof window.location.replace === "function") {
+            window.location.replace(next);
+            return;
+          }
+        } catch {
+          // Fall through to a plain reload.
+        }
+        try {
+          if (next) window.location.href = next;
+        } catch {
+          // Ignore restricted location assignments.
+        }
+        window.location.reload();
+      };
+      const recoverFromModuleLoadFailure = async (force) => {
+        // Offline module-load failures are expected when an asset was never
+        // cached: keep the usable error UI and never purge caches or unregister
+        // the Service Worker on a transient read/network failure.
+        if (navigator.onLine === false) {
+          return;
+        }
+        try {
+          if (
+            !force &&
+            window.sessionStorage.getItem(MODULE_RECOVERY_KEY) === "1"
+          ) {
+            return;
+          }
+          window.sessionStorage.setItem(MODULE_RECOVERY_KEY, "1");
+        } catch {
+          // Ignore private-mode storage failures.
+        }
+        try {
+          if ("serviceWorker" in navigator) {
+            const registrations =
+              await navigator.serviceWorker.getRegistrations();
+            const waiting = registrations
+              .map((registration) => registration.waiting)
+              .find(Boolean);
+            if (waiting) {
+              const controllerChanged = await new Promise((resolve) => {
+                let done = false;
+                let timer = null;
+                const finish = (changed) => {
+                  if (done) return;
+                  done = true;
+                  if (timer !== null) window.clearTimeout(timer);
+                  try {
+                    navigator.serviceWorker.removeEventListener?.(
+                      "controllerchange",
+                      onControllerChange,
+                    );
+                  } catch {
+                    // Ignore listener cleanup failures.
+                  }
+                  resolve(changed);
+                };
+                const onControllerChange = () => finish(true);
+                navigator.serviceWorker.addEventListener(
+                  "controllerchange",
+                  onControllerChange,
+                  { once: true },
+                );
+                timer = window.setTimeout(() => finish(false), 1200);
+                try {
+                  waiting.postMessage({ type: "SKIP_WAITING" });
+                } catch {
+                  finish(false);
+                }
+              });
+              if (controllerChanged) {
+                window.location.reload();
+                return;
+              }
+            }
+          }
+        } catch {
+          // Fall through to a fresh cache-busting boot below.
+        }
+        // Retry a fresh shell/module boot while retaining shell/WASM/static/data/
+        // artwork caches and the registration: transient failures must not wipe
+        // valid cached bytes.
+        reloadFreshBoot();
       };
       const retryBtn = document.getElementById("app-loader-retry-btn");
       if (retryBtn) {
         retryBtn.addEventListener("click", () => {
           if (!window.__YGO_BOOT__) {
-            location.reload();
+            void recoverFromModuleLoadFailure(true);
           }
         });
       }
@@ -233,6 +410,7 @@
         showBootError(
           "Failed to load the app. Please refresh or click Retry.",
         );
+        void recoverFromModuleLoadFailure(false);
       };
       if (document.documentElement.dataset.boot !== "home") {
         const loader = document.getElementById("app-loader");
@@ -246,7 +424,13 @@
 
   <header id="boot-topbar" class="topbar">
     <div class="brand">
-      <a href="/" class="brand-home-link" id="boot-brand-link">
+      <a
+        href="/"
+        class="brand-home-link"
+        id="boot-brand-link"
+        aria-label="YGO Card Compiler home"
+        title="YGO Card Compiler"
+      >
         <img
           class="brand-logo"
           src="/logo.svg"
@@ -274,6 +458,86 @@
         <kbd class="topbar-search-hint" aria-hidden="true">/</kbd>
       </form>
     </search>
+
+    <div class="topbar-pwa-slot" data-pwa-topbar-slot="boot">
+      <section
+        id="pwa-experience"
+        class="pwa-experience"
+        aria-label="App status and updates"
+      >
+        <span
+          id="pwa-status"
+          class="pwa-pill pwa-connection-pill"
+          data-connection="online"
+          role="status"
+          aria-live="polite"
+          aria-label="Online"
+          title="You are online"
+        >
+          <span class="pwa-status-dot" aria-hidden="true"></span>
+          <span id="pwa-status-text">Online</span>
+        </span>
+        <button
+          type="button"
+          id="pwa-install-btn"
+          class="pwa-action-btn pwa-install-btn"
+          aria-label="Install app"
+          title="Install app"
+          hidden
+        >
+          <svg
+            class="topbar-action-icon pwa-install-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M12 15V3" />
+          </svg>
+          <span class="pwa-label-full">Install App</span>
+          <span class="pwa-label-compact" aria-hidden="true">Install</span>
+        </button>
+        <button
+          type="button"
+          id="pwa-update-btn"
+          class="pwa-action-btn pwa-update-btn"
+          aria-label="Update available — refresh"
+          title="Update available — refresh"
+          hidden
+        >
+          <span class="pwa-label-full">Update Available — Refresh</span>
+          <span class="pwa-label-compact" aria-hidden="true">Update</span>
+        </button>
+        <button
+          type="button"
+          id="pwa-data-update-btn"
+          class="pwa-action-btn pwa-data-btn"
+          aria-label="Card list updated — refresh"
+          title="Card list updated — refresh"
+          hidden
+        >
+          <span class="pwa-label-full">Card list updated — Refresh</span>
+          <span class="pwa-label-compact" aria-hidden="true">Refresh</span>
+        </button>
+        <span
+          id="pwa-storage-notice"
+          class="pwa-pill pwa-storage-pill"
+          role="status"
+          aria-label="Storage low — background caching paused"
+          title="Storage low — background caching paused"
+          hidden
+        >
+          <span class="pwa-label-full">Storage low — background caching paused</span>
+          <span class="pwa-label-compact" aria-hidden="true">Storage low</span>
+        </span>
+      </section>
+    </div>
 
     <div class="topbar-actions">
       <a
@@ -354,6 +618,7 @@
       </button>
     </div>
   </header>
+
 
   <div id="app"></div>
 

@@ -1,9 +1,9 @@
 use crate::components::duel_board::{
     board_zone_spec, compute_floating_badge_width, emz_slot_for_side,
-    resolve_collision_free_badge_pos, BadgeRect, BoardZoneSpec, CenterStageOverlay, EmzSlotSpec,
-    CARD_SLOT_H, CARD_SLOT_W, CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY, EMZ_SLOTS, FLANK_CARD_H,
-    FLANK_CARD_W, PLAYER_5SLOT_X, PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y, PLAYMAT_HEIGHT,
-    PLAYMAT_WIDTH,
+    resolve_collision_free_badge_pos, smil_begin, smil_repeat_count, BadgeRect, BoardZoneSpec,
+    CenterStageOverlay, EmzSlotSpec, CARD_SLOT_H, CARD_SLOT_W, CHAIN_LINK_NODE_CX,
+    CHAIN_LINK_NODE_CY, EMZ_SLOTS, FLANK_CARD_H, FLANK_CARD_W, PLAYER_5SLOT_X, PLAYMAT_CENTER_X,
+    PLAYMAT_CENTER_Y, PLAYMAT_HEIGHT, PLAYMAT_WIDTH,
 };
 use dioxus::prelude::*;
 use std::borrow::Cow;
@@ -2964,7 +2964,9 @@ fn render_origin_beacon_svg(beacon: &SelfOriginBeaconOverlay) -> Element {
                     attribute_name: "fill-opacity",
                     values: "0.08;0.24;0.08",
                     dur: "1.8s",
-                    repeat_count: "indefinite",
+                    repeat_count: smil_repeat_count(),
+                    begin: smil_begin("0s"),
+                    fill: "freeze",
                 }
             }
             polygon {
@@ -3923,8 +3925,9 @@ fn render_redirect_stream_svg(redir: &AuraRedirectOverlay) -> Element {
                     animateMotion {
                         path: "{redir.d_detour}",
                         dur: "1.2s",
-                        begin: "{begin_s}",
-                        repeat_count: "indefinite",
+                        begin: smil_begin(begin_s.to_string()),
+                        repeat_count: smil_repeat_count(),
+                        fill: "freeze",
                     }
                 }
             }
@@ -4042,7 +4045,9 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                         animateMotion {
                             path: "{bolt_d}",
                             dur: "1.1s",
-                            repeat_count: "indefinite",
+                            repeat_count: smil_repeat_count(),
+                            begin: smil_begin("0s"),
+                            fill: "freeze",
                         }
                     }
                     if rule.is_temporary {

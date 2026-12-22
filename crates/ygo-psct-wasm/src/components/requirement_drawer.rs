@@ -1,4 +1,4 @@
-use crate::app::{Route, WorkspaceTab};
+use crate::app::{AppContext, Route, WorkspaceTab};
 use crate::bridge::{
     focus_expanded_section_modal, focus_inline_section_control,
     restore_expanded_section_trigger_focus, sleep_ms,
@@ -478,6 +478,7 @@ pub fn RequirementDrawerView(
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedExpandedRequirements>)));
 
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+    let app_ctx = try_use_context::<AppContext>();
     let active_req = active_query();
     let active_label = active_req.as_ref().map(|r| r.label.clone());
 
@@ -852,6 +853,9 @@ pub fn RequirementDrawerView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            if let Some(ctx) = app_ctx {
+                                                                ctx.request_popularity_load();
+                                                            }
                                                             if section_searches.peek().is_pending(set_idx) {
                                                                 section_searches.write().flush_now(set_idx);
                                                             }
@@ -877,6 +881,9 @@ pub fn RequirementDrawerView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
+                                                        if let Some(ctx) = app_ctx {
+                                                            ctx.request_popularity_load();
+                                                        }
                                                         if section_searches.peek().is_pending(set_idx) {
                                                             section_searches.write().flush_now(set_idx);
                                                         }
@@ -1310,6 +1317,7 @@ pub fn ArchetypeMembershipView(
     });
 
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+    let app_ctx = try_use_context::<AppContext>();
 
     let card_context_changed = {
         let prev = last_card_context.borrow();
@@ -1792,6 +1800,9 @@ pub fn ArchetypeMembershipView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            if let Some(ctx) = app_ctx {
+                                                                ctx.request_popularity_load();
+                                                            }
                                                             if section_searches.peek().is_pending(sec_idx) {
                                                                 section_searches.write().flush_now(sec_idx);
                                                             }
@@ -1817,6 +1828,9 @@ pub fn ArchetypeMembershipView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
+                                                        if let Some(ctx) = app_ctx {
+                                                            ctx.request_popularity_load();
+                                                        }
                                                         if section_searches.peek().is_pending(sec_idx) {
                                                             section_searches.write().flush_now(sec_idx);
                                                         }

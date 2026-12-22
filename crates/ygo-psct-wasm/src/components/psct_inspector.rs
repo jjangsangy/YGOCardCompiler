@@ -2,8 +2,8 @@ use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, HoveredCardState,
 };
 use crate::components::duel_board::{
-    apply_effect_entry_stop_to_signals, resolve_effect_entry_selection, CachedBoardMeta,
-    PassiveBulletSelection,
+    apply_effect_entry_stop_to_signals, bump_selection_version, resolve_effect_entry_selection,
+    CachedBoardMeta, PassiveBulletSelection,
 };
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
@@ -442,14 +442,20 @@ pub(crate) fn apply_clause_step_selection(
     steps: &[VisualStep],
     start: usize,
     count: usize,
-    mut is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     mut active_step_idx: Signal<Option<usize>>,
     mut active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
     span_override: Option<Span>,
     mut active_conjunction: Signal<Option<ConjunctionKind>>,
 ) -> bool {
-    if count > 0 {
+    let before = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+    );
+    let changed = if count > 0 {
         if let Some(mut eff_sig) = active_effect_span {
             if *eff_sig.peek() != span_override {
                 eff_sig.set(span_override);
@@ -457,9 +463,6 @@ pub(crate) fn apply_clause_step_selection(
         }
         if active_conjunction.peek().is_some() {
             active_conjunction.set(None);
-        }
-        if *is_playing.peek() {
-            is_playing.set(false);
         }
         let range = resolve_highlighted_step_range(steps, start, 1);
         active_step_idx.set(Some(range.0));
@@ -474,15 +477,25 @@ pub(crate) fn apply_clause_step_selection(
         if active_conjunction.peek().is_some() {
             active_conjunction.set(None);
         }
-        if *is_playing.peek() {
-            is_playing.set(false);
-        }
         active_step_idx.set(None);
         active_step_range.set((0, 0));
         true
     } else {
         false
+    };
+    if !changed {
+        return false;
     }
+    let after = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,7 +504,7 @@ fn select_clause_step_range(
     steps: &[VisualStep],
     start: usize,
     count: usize,
-    is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
@@ -502,7 +515,7 @@ fn select_clause_step_range(
         steps,
         start,
         count,
-        is_playing,
+        selection_version,
         active_step_idx,
         active_step_range,
         active_effect_span,
@@ -519,7 +532,7 @@ fn select_clause_step_range_key(
     steps: &[VisualStep],
     start: usize,
     count: usize,
-    is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
@@ -533,7 +546,7 @@ fn select_clause_step_range_key(
         steps,
         start,
         count,
-        is_playing,
+        selection_version,
         active_step_idx,
         active_step_range,
         active_effect_span,
@@ -556,7 +569,7 @@ pub(crate) fn apply_numbered_effect_selection(
     card_id: u32,
     start: usize,
     count: usize,
-    mut is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
@@ -575,7 +588,7 @@ pub(crate) fn apply_numbered_effect_selection(
             steps,
             start,
             count,
-            is_playing,
+            selection_version,
             active_step_idx,
             active_step_range,
             active_effect_span,
@@ -586,6 +599,14 @@ pub(crate) fn apply_numbered_effect_selection(
     if count == 0 && span_override.is_none() {
         return false;
     }
+    let before = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
     if let Some(mut eff_sig) = active_effect_span {
         if *eff_sig.peek() != span_override {
             eff_sig.set(span_override);
@@ -593,9 +614,6 @@ pub(crate) fn apply_numbered_effect_selection(
     }
     if active_conjunction.peek().is_some() {
         active_conjunction.set(None);
-    }
-    if *is_playing.peek() {
-        is_playing.set(false);
     }
     let entry =
         resolve_effect_entry_selection(steps, &meta.modal_groups, span_override, start, count);
@@ -609,6 +627,17 @@ pub(crate) fn apply_numbered_effect_selection(
         active_step_idx,
         active_step_range,
     );
+    let after = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
     true
 }
 
@@ -620,7 +649,7 @@ fn select_numbered_effect_range(
     card_id: u32,
     start: usize,
     count: usize,
-    is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
@@ -635,7 +664,7 @@ fn select_numbered_effect_range(
         card_id,
         start,
         count,
-        is_playing,
+        selection_version,
         active_step_idx,
         active_step_range,
         active_effect_span,
@@ -656,7 +685,7 @@ fn select_numbered_effect_range_key(
     card_id: u32,
     start: usize,
     count: usize,
-    is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
@@ -674,7 +703,7 @@ fn select_numbered_effect_range_key(
         card_id,
         start,
         count,
-        is_playing,
+        selection_version,
         active_step_idx,
         active_step_range,
         active_effect_span,
@@ -693,16 +722,20 @@ fn apply_passive_bullet_selection(
     card_id: u32,
     block_span: Span,
     bullet_idx: usize,
-    mut is_playing: Signal<bool>,
+    selection_version: Option<Signal<u32>>,
     mut active_step_idx: Signal<Option<usize>>,
     mut active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
     mut active_conjunction: Signal<Option<ConjunctionKind>>,
     mut active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
 ) {
-    if *is_playing.peek() {
-        is_playing.set(false);
-    }
+    let before = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
     if active_conjunction.peek().is_some() {
         active_conjunction.set(None);
     }
@@ -716,6 +749,16 @@ fn apply_passive_bullet_selection(
     }
     active_step_idx.set(None);
     active_step_range.set((0, 0));
+    let after = (
+        active_effect_span.as_ref().and_then(|s| *s.peek()),
+        *active_conjunction.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
 }
 
 /// Resolves the sole passive/self-lock block span to highlight by default on cards with zero
@@ -765,7 +808,7 @@ pub fn PsctInspectorView(
     active_step_range: Signal<(usize, usize)>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
-    is_playing: Signal<bool>,
+    #[props(default)] selection_version: Option<Signal<u32>>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] timing_guide_open: Option<Signal<bool>>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
@@ -863,7 +906,7 @@ pub fn PsctInspectorView(
                             active_conjunction,
                             timing_guide_open: Some(guide_open),
                             active_query,
-                            is_playing,
+                            selection_version,
                             active_effect_span,
                             default_passive_span,
                             board_meta: board_meta.clone(),
@@ -903,7 +946,7 @@ pub fn PsctInspectorView(
                         active_conjunction,
                         timing_guide_open: Some(guide_open),
                         active_query,
-                        is_playing,
+                        selection_version,
                         active_effect_span,
                         default_passive_span,
                         board_meta: board_meta.clone(),
@@ -974,7 +1017,7 @@ pub fn PsctBlocksView(
     active_conjunction: Signal<Option<ConjunctionKind>>,
     #[props(default)] timing_guide_open: Option<Signal<bool>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
-    is_playing: Signal<bool>,
+    #[props(default)] selection_version: Option<Signal<u32>>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] default_passive_span: Option<Span>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
@@ -1132,7 +1175,7 @@ pub fn PsctBlocksView(
                                         &steps_click,
                                         0,
                                         0,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1148,7 +1191,7 @@ pub fn PsctBlocksView(
                                         &steps_key,
                                         0,
                                         0,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1170,7 +1213,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_click,
                                                 0,
                                                 0,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -1186,7 +1229,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_key,
                                                 0,
                                                 0,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -1254,7 +1297,7 @@ pub fn PsctBlocksView(
                                     &steps_click,
                                     step_start,
                                     step_count,
-                                    is_playing,
+                                    selection_version,
                                     active_step_idx,
                                     active_step_range,
                                     active_effect_span,
@@ -1269,7 +1312,7 @@ pub fn PsctBlocksView(
                                         &steps_key,
                                         step_start,
                                         step_count,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1291,7 +1334,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_click,
                                                 step_start,
                                                 step_count,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -1307,7 +1350,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_key,
                                                 step_start,
                                                 step_count,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -1389,7 +1432,7 @@ pub fn PsctBlocksView(
                                     card_id,
                                     step_start,
                                     step_count,
-                                    is_playing,
+                                    selection_version,
                                     active_step_idx,
                                     active_step_range,
                                     active_effect_span,
@@ -1413,7 +1456,7 @@ pub fn PsctBlocksView(
                                         card_id,
                                         step_start,
                                         step_count,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1431,7 +1474,7 @@ pub fn PsctBlocksView(
                                         card_id,
                                         step_start,
                                         step_count,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1543,7 +1586,7 @@ pub fn PsctBlocksView(
                                                                     &steps_b_click,
                                                                     b_start,
                                                                     b_count,
-                                                                    is_playing,
+                                                                    selection_version,
                                                                     active_step_idx,
                                                                     active_step_range,
                                                                     active_effect_span,
@@ -1555,7 +1598,7 @@ pub fn PsctBlocksView(
                                                                     card_id,
                                                                     span,
                                                                     b_idx,
-                                                                    is_playing,
+                                                                    selection_version,
                                                                     active_step_idx,
                                                                     active_step_range,
                                                                     active_effect_span,
@@ -1581,7 +1624,7 @@ pub fn PsctBlocksView(
                                                                         &steps_b_marker_click,
                                                                         b_start,
                                                                         b_count,
-                                                                        is_playing,
+                                                                        selection_version,
                                                                         active_step_idx,
                                                                         active_step_range,
                                                                         active_effect_span,
@@ -1593,7 +1636,7 @@ pub fn PsctBlocksView(
                                                                         card_id,
                                                                         span,
                                                                         b_idx,
-                                                                        is_playing,
+                                                                        selection_version,
                                                                         active_step_idx,
                                                                         active_step_range,
                                                                         active_effect_span,
@@ -1615,7 +1658,7 @@ pub fn PsctBlocksView(
                                                                         &steps_b_marker_key,
                                                                         b_start,
                                                                         b_count,
-                                                                        is_playing,
+                                                                        selection_version,
                                                                         active_step_idx,
                                                                         active_step_range,
                                                                         active_effect_span,
@@ -1627,7 +1670,7 @@ pub fn PsctBlocksView(
                                                                         card_id,
                                                                         span,
                                                                         b_idx,
-                                                                        is_playing,
+                                                                        selection_version,
                                                                         active_step_idx,
                                                                         active_step_range,
                                                                         active_effect_span,
@@ -1766,7 +1809,7 @@ pub fn PsctBlocksView(
                                         &steps_click,
                                         step_start,
                                         step_count,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1782,7 +1825,7 @@ pub fn PsctBlocksView(
                                         &steps_key,
                                         step_start,
                                         step_count,
-                                        is_playing,
+                                        selection_version,
                                         active_step_idx,
                                         active_step_range,
                                         active_effect_span,
@@ -1804,7 +1847,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_click,
                                                 step_start,
                                                 step_count,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -1820,7 +1863,7 @@ pub fn PsctBlocksView(
                                                 &steps_badge_key,
                                                 step_start,
                                                 step_count,
-                                                is_playing,
+                                                selection_version,
                                                 active_step_idx,
                                                 active_step_range,
                                                 active_effect_span,
@@ -2449,6 +2492,7 @@ mod tests {
         active_conjunction: Option<ConjunctionKind>,
         timing_guide_open: bool,
         is_playing: bool,
+        selection_version: u32,
         branch_step_filter: Option<Vec<usize>>,
         active_passive_bullet: Option<PassiveBulletSelection>,
     }
@@ -2520,6 +2564,7 @@ mod tests {
         let timing_guide_open = use_signal(|| false);
         let active_query = use_signal(|| None::<ActiveRequirementQuery>);
         let is_playing = use_signal(|| true);
+        let selection_version = use_signal(|| 0u32);
         let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
         let mut active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
@@ -2530,6 +2575,7 @@ mod tests {
             active_conjunction: active_conjunction(),
             timing_guide_open: timing_guide_open(),
             is_playing: is_playing(),
+            selection_version: selection_version(),
             branch_step_filter: branch_step_filter().map(|s| s.to_vec()),
             active_passive_bullet: active_passive_bullet(),
         };
@@ -2549,7 +2595,7 @@ mod tests {
                     &steps_cb,
                     start,
                     count,
-                    is_playing,
+                    Some(selection_version),
                     active_step_idx,
                     active_step_range,
                     Some(active_effect_span),
@@ -2568,7 +2614,7 @@ mod tests {
                 card_id,
                 start,
                 count,
-                is_playing,
+                Some(selection_version),
                 active_step_idx,
                 active_step_range,
                 Some(active_effect_span),
@@ -2585,7 +2631,7 @@ mod tests {
                     card_id,
                     block_span,
                     bullet_idx,
-                    is_playing,
+                    Some(selection_version),
                     active_step_idx,
                     active_step_range,
                     Some(active_effect_span),
@@ -2615,12 +2661,12 @@ mod tests {
                     recipe.block_span,
                     recipe.step_start,
                     recipe.step_count,
-                    is_playing,
                     active_effect_span,
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
                     Some(active_passive_bullet),
+                    Some(selection_version),
                 );
                 true
             }
@@ -2648,7 +2694,7 @@ mod tests {
                     active_conjunction,
                     timing_guide_open: Some(timing_guide_open),
                     active_query,
-                    is_playing,
+                    selection_version: Some(selection_version),
                     active_effect_span: Some(active_effect_span),
                     board_meta: Some(Rc::clone(&props.board_meta)),
                     branch_step_filter: Some(branch_step_filter),
@@ -2665,7 +2711,7 @@ mod tests {
                         active_conjunction,
                         timing_guide_open: Some(timing_guide_open),
                         active_query,
-                        is_playing,
+                        selection_version: Some(selection_version),
                         active_effect_span: Some(active_effect_span),
                         board_meta: Some(Rc::clone(&props.board_meta)),
                         branch_step_filter: Some(branch_step_filter),
@@ -2684,7 +2730,7 @@ mod tests {
                         active_step_range,
                         active_effect_span,
                         active_query,
-                        is_playing,
+                        selection_version: Some(selection_version),
                         search_query: String::new(),
                         document: Some(Rc::clone(&props.document)),
                         board_meta: Some(Rc::clone(&props.board_meta)),
@@ -3062,7 +3108,14 @@ mod tests {
         ));
         {
             let st = snap.borrow();
-            assert!(!st.is_playing, "clicking an effect box must stop playback");
+            assert!(
+                st.is_playing,
+                "clicking an effect box must keep autoplay running instead of pausing"
+            );
+            assert!(
+                st.selection_version >= 1,
+                "clicking an effect box must notify playback to re-resolve stops for the new selection"
+            );
             assert_eq!(
                 st.active_conjunction, None,
                 "clicking an effect box must clear any previously pinned conjunction"

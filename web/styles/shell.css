@@ -2,6 +2,9 @@
 
 :root {
   --topbar-height: 61px;
+  --topbar-control-height: 2rem;
+  --topbar-control-font-size: 0.75rem;
+  --topbar-control-padding-x: 0.62rem;
 }
 
 .topbar {
@@ -9,24 +12,28 @@
   --brand-fs: 1.2rem;
   --logo-sz: 32px;
   --action-gap: 0.55rem;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: auto minmax(72px, 1fr) auto auto;
+  grid-template-areas: "brand search pwa actions";
   align-items: center;
   padding: 0.78rem
     max(clamp(1.25rem, 2.2vw, 2.5rem), calc((100% - 2400px) / 2 + 2.5rem));
   background: rgba(7, 10, 18, 0.96);
   backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--panel-border);
-  gap: 1.25rem;
+  column-gap: var(--action-gap);
+  row-gap: 0.6rem;
   position: sticky;
   top: 0;
   z-index: 100;
 }
 
 .brand {
+  grid-area: brand;
   display: flex;
   align-items: center;
   gap: var(--brand-gap);
+  min-width: max-content;
   flex-shrink: 0;
 
   & :is(h1, .brand-title) {
@@ -34,6 +41,7 @@
     margin: 0;
     font-weight: 800;
     letter-spacing: -0.015em;
+    white-space: nowrap;
     background: linear-gradient(
       135deg,
       var(--text-main) 0%,
@@ -48,7 +56,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--brand-gap);
-  min-width: 0;
+  min-width: max-content;
   max-width: 100%;
   text-decoration: none;
   color: inherit;
@@ -76,11 +84,10 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
 }
 
 .topbar-search-cluster {
+  grid-area: search;
   display: flex;
   align-items: center;
-  flex: 1 1 auto;
-  min-width: 280px;
-  max-width: 1240px;
+  min-width: 0;
 
   & .search-row {
     position: relative;
@@ -131,6 +138,7 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
 }
 
 .topbar-actions {
+  grid-area: actions;
   display: flex;
   align-items: center;
   gap: var(--action-gap);
@@ -142,13 +150,15 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
   align-items: center;
   justify-content: center;
   gap: 0.4em;
+  height: var(--topbar-control-height);
+  min-height: var(--topbar-control-height);
   background: rgba(30, 41, 59, 0.75);
   color: var(--text-secondary);
   border: 1px solid rgba(71, 85, 105, 0.6);
   border-radius: 8px;
-  padding: 0.42rem 0.8rem;
-  font-size: var(--fs-ui);
-  line-height: 1.25;
+  padding: 0 var(--topbar-control-padding-x);
+  font-size: var(--topbar-control-font-size);
+  line-height: 1;
   white-space: nowrap;
   transition: all 0.15s ease;
 
@@ -211,7 +221,7 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
 
 .shortcuts-help-btn {
   min-width: 2.15rem;
-  padding-inline: 0.56rem;
+  padding-inline: var(--topbar-control-padding-x);
   font-weight: 700;
   color: var(--text-muted);
   border-color: rgba(100, 116, 139, 0.52);
@@ -273,128 +283,117 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
 @media (max-width: 1120px) {
   .topbar {
     padding-inline: 1.15rem;
-    gap: 0.75rem;
-  }
-
-  .topbar-search-cluster {
-    min-width: 140px;
+    row-gap: 0.75rem;
   }
 }
 
-@media (max-width: 860px) and (min-height: 521px) {
-  :root {
-    --topbar-height: 105px;
-  }
-
-  .topbar {
-    flex-wrap: wrap;
-    --brand-fs: clamp(0.82rem, calc(0.68rem + 0.5vmin), 1.05rem);
-  }
-
-  .brand {
-    flex: 1 1 0%;
-    min-width: 0;
-  }
-
-  .topbar-search-cluster {
-    order: 3;
-    flex: 1 1 100%;
-    max-width: 100%;
-    min-width: 0;
+/* Compact / tablet viewports use the logo mark only so brand + search + PWA
+   controls + nav actions tile on one row. The brand link keeps an accessible
+   aria-label/title and the wordmark stays in the DOM for screen readers. */
+@media (max-width: 920px) {
+  /* Both the static boot shell (`.brand-title`) and the mounted Dioxus app
+     topbar (`<h1>` inside `.brand-home-link`) must render logo-only here. */
+  .brand-title,
+  .brand-home-link > h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 
 @media (max-width: 680px) {
   :root {
-    --topbar-height: 86px;
+    --topbar-height: 52px;
+    --topbar-control-height: 1.85rem;
+    --topbar-control-font-size: 0.7rem;
+    --topbar-control-padding-x: 0.48rem;
   }
 
   .topbar {
+    grid-template-columns: auto minmax(32px, 1fr) auto auto;
     padding: 0.48rem 0.65rem;
-    gap: 0.45rem;
+    row-gap: 0.45rem;
     --brand-gap: 0.42rem;
-    --brand-fs: clamp(0.84rem, 3.6vw, 1.05rem);
     --logo-sz: 26px;
     --action-gap: 0.3rem;
   }
 
-  .brand {
-    flex: 1 1 0%;
-    min-width: 0;
-
-    & :is(h1, .brand-title) {
-      min-width: 0;
-      letter-spacing: -0.022em;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-  }
-
-  .brand-home-link {
-    overflow: hidden;
-  }
-
-  .topbar-search-cluster {
-    min-width: 0;
-  }
-
   .topbar-actions .tab-btn {
-    padding: 0.3rem 0.48rem;
-    font-size: 0.72rem;
+    padding: 0 var(--topbar-control-padding-x);
+    font-size: var(--topbar-control-font-size);
   }
 
   .topbar-actions .shortcuts-help-btn {
     min-width: 1.75rem;
-    padding-inline: 0.42rem;
+    padding-inline: var(--topbar-control-padding-x);
   }
 }
 
-@media (max-width: 480px) {
+/* Any visible optional PWA notice (update, data refresh, storage low, or any
+   combination) genuinely cannot share a compact phone line without collapsing
+   the search field, so it gets a deterministic centered second row. Normal
+   status/install (including install-only) stays on the single row above. */
+@media (max-width: 521px) and (min-height: 521px) {
+  .topbar:has(#pwa-update-btn:not([hidden])),
+  .topbar:has(#pwa-data-update-btn:not([hidden])),
+  .topbar:has(#pwa-storage-notice:not([hidden])) {
+    grid-template-columns: auto minmax(32px, 1fr) auto;
+    grid-template-areas:
+      "brand search actions"
+      "pwa pwa pwa";
+    row-gap: 0.45rem;
+  }
+
+  .topbar:has(#pwa-update-btn:not([hidden])) .topbar-pwa-slot,
+  .topbar:has(#pwa-data-update-btn:not([hidden])) .topbar-pwa-slot,
+  .topbar:has(#pwa-storage-notice:not([hidden])) .topbar-pwa-slot {
+    justify-content: center;
+  }
+}
+
+/* Compact token band covers the full 480-600px portrait transition where the
+   all-notice PWA cluster still tiles on one row with compact controls. */
+@media (max-width: 600px) {
   :root {
-    --topbar-height: 76px;
+    --topbar-height: 46px;
+    --topbar-control-height: 1.7rem;
+    --topbar-control-font-size: 0.65rem;
+    --topbar-control-padding-x: 0.34rem;
   }
 
   .topbar {
-    padding: 0.44rem 0.5rem;
-    gap: 0.35rem;
-    --brand-gap: 0;
-    --logo-sz: 26px;
-    --action-gap: 0.28rem;
-  }
-
-  .brand {
-    flex: 0 0 auto;
-
-    & :is(h1, .brand-title) {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
+    padding: 0.42rem 0.4rem;
+    row-gap: 0.28rem;
+    --brand-gap: 0.28rem;
+    --logo-sz: 22px;
+    --action-gap: 0.2rem;
   }
 
   .topbar-actions .tab-btn {
-    padding: 0.28rem 0.44rem;
-    font-size: 0.7rem;
+    padding: 0 var(--topbar-control-padding-x);
+    font-size: var(--topbar-control-font-size);
   }
 
   .topbar-actions .shortcuts-help-btn {
-    min-width: 1.65rem;
-    padding-inline: 0.36rem;
+    min-width: 1.5rem;
+    padding-inline: var(--topbar-control-padding-x);
   }
 }
 
 @media (max-width: 400px) {
   :root {
-    --topbar-height: 75px;
+    --topbar-height: 46px;
+    --topbar-control-height: 1.7rem;
+    --topbar-control-font-size: 0.65rem;
+    --topbar-control-padding-x: 0.34rem;
   }
 
   .topbar {
     padding: 0.42rem 0.4rem;
-    gap: 0.28rem;
+    row-gap: 0.28rem;
     --brand-gap: 0.28rem;
     --logo-sz: 22px;
     --action-gap: 0.2rem;
@@ -402,41 +401,45 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
 
   .topbar-actions .tab-btn {
     gap: 0.28em;
-    padding: 0.26rem 0.34rem;
-    font-size: 0.65rem;
+    padding: 0 var(--topbar-control-padding-x);
+    font-size: var(--topbar-control-font-size);
   }
 
   .topbar-actions .shortcuts-help-btn {
     min-width: 1.45rem;
-    padding-inline: 0.28rem;
+    padding-inline: var(--topbar-control-padding-x);
+  }
+}
+
+/* Ultra-narrow portrait compact phones keep the single-row topbar, so the
+   search input trims its horizontal padding to preserve >=48px of editable
+   text content down to the 305px sweep boundary. Landscape/short heights use
+   their own compact padding above; optional PWA notice states use the
+   centered second-row fallback and are unaffected. */
+@media (max-width: 340px) and (min-height: 521px) {
+  .topbar-search-cluster .search-row input {
+    padding-inline: 0.42rem;
   }
 }
 
 @media (max-height: 520px) {
   :root {
-    --topbar-height: 40px;
+    --topbar-height: 38px;
+    --topbar-control-height: 1.75rem;
+    --topbar-control-font-size: 0.7rem;
+    --topbar-control-padding-x: 0.4rem;
   }
 
   .topbar {
-    flex-wrap: nowrap;
+    grid-template-columns: auto minmax(56px, 1fr) auto auto;
     padding: 0.28rem 0.65rem;
-    gap: 0.45rem;
+    row-gap: 0.45rem;
     --brand-gap: 0.4rem;
-    --brand-fs: 0.86rem;
     --logo-sz: 24px;
     --action-gap: 0.35rem;
   }
 
-  .brand {
-    min-width: 0;
-    flex-shrink: 0;
-  }
-
   .topbar-search-cluster {
-    order: 0;
-    flex: 1 1 160px;
-    min-width: 110px;
-
     & .search-row input {
       padding: 0.22rem 0.52rem;
       font-size: 0.72rem;
@@ -445,25 +448,83 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
   }
 
   .topbar-actions .tab-btn {
-    padding: 0.22rem 0.5rem;
-    font-size: 0.7rem;
-    height: 28px;
+    padding: 0 var(--topbar-control-padding-x);
+    font-size: var(--topbar-control-font-size);
+    height: var(--topbar-control-height);
   }
 
   .topbar-actions .shortcuts-help-btn {
     min-width: 1.75rem;
-    padding-inline: 0.4rem;
+    padding-inline: var(--topbar-control-padding-x);
   }
 }
 
-@media (max-width: 640px) and (max-height: 520px) {
+/* Short landscape viewports share compact control tokens and a single
+   deterministic row while the combined width fits. */
+@media (max-width: 860px) and (max-height: 520px) {
+  :root {
+    --topbar-height: 42px;
+    --topbar-control-height: 1.55rem;
+    --topbar-control-font-size: 0.64rem;
+    --topbar-control-padding-x: 0.3rem;
+  }
+
   .topbar {
-    --brand-fs: 0.82rem;
+    grid-template-columns: auto minmax(40px, 1fr) auto auto;
+    grid-template-areas: "brand search pwa actions";
+    align-content: center;
+    row-gap: 0.22rem;
+    column-gap: var(--action-gap);
+    padding: 0.22rem 0.4rem;
+    --brand-gap: 0.25rem;
+    --logo-sz: 20px;
+    --action-gap: 0.18rem;
   }
 
   .topbar-search-cluster {
-    flex: 1 1 100px;
-    min-width: 72px;
+    min-width: 0;
+    max-width: 100%;
+
+    & .search-row input {
+      height: 26px;
+      padding: 0.16rem 0.46rem;
+      font-size: 0.7rem;
+    }
+  }
+
+  .topbar-actions .tab-btn {
+    padding: 0 var(--topbar-control-padding-x);
+    font-size: var(--topbar-control-font-size);
+    height: var(--topbar-control-height);
+  }
+
+  .topbar-actions .shortcuts-help-btn {
+    min-width: var(--topbar-control-height);
+    padding-inline: var(--topbar-control-padding-x);
+  }
+}
+
+/* Narrow landscape where any optional PWA notice genuinely cannot fit on one
+   line while preserving a usable search field: keep the header controls on row
+   1 and center the full PWA cluster on a deliberate second row without spacer
+   columns. Above 521px the widest all-notice single row still keeps >=48px of
+   editable search content, so cover the whole collapse band with the same
+   521px threshold used by the portrait fallback. */
+@media (max-width: 521px) and (max-height: 520px) {
+  .topbar:has(#pwa-update-btn:not([hidden])),
+  .topbar:has(#pwa-data-update-btn:not([hidden])),
+  .topbar:has(#pwa-storage-notice:not([hidden])) {
+    grid-template-columns: auto minmax(40px, 1fr) auto;
+    grid-template-areas:
+      "brand search actions"
+      "pwa pwa pwa";
+    row-gap: 0.22rem;
+  }
+
+  .topbar:has(#pwa-update-btn:not([hidden])) .topbar-pwa-slot,
+  .topbar:has(#pwa-data-update-btn:not([hidden])) .topbar-pwa-slot,
+  .topbar:has(#pwa-storage-notice:not([hidden])) .topbar-pwa-slot {
+    justify-content: center;
   }
 }
 

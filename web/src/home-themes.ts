@@ -17,6 +17,9 @@ export const HOME_SHARED_STEMS = [
 export type HomeSharedStem = (typeof HOME_SHARED_STEMS)[number];
 
 export const HOME_THEME_STORAGE_KEY = "ygo:home-theme";
+export const HOME_THEME_CACHED_STORAGE_KEY = "ygo:home-theme-cached";
+export const HOME_THEME_CACHE_RELEASE_STORAGE_KEY =
+  "ygo:home-theme-cache-release";
 
 export const DEFAULT_HOME_THEME_SLUG = "dragoon";
 
@@ -339,6 +342,38 @@ export function buildHomePictureAttrs(
   };
 }
 
+/** Every responsive variant required for a stem to render offline at any viewport/DPR. */
+export function buildHomeStemResponsivePaths(
+  basePath: string,
+  stem: string,
+): string[] {
+  const paths = [
+    `${basePath}/${stem}-800w.avif`,
+    `${basePath}/${stem}-800w.webp`,
+    `${basePath}/${stem}.avif`,
+    `${basePath}/${stem}.webp`,
+  ];
+  if (stem === "effect-breakdown") {
+    paths.push(
+      `${basePath}/${stem}-3200w.avif`,
+      `${basePath}/${stem}-3200w.webp`,
+    );
+  }
+  return paths;
+}
+
+/** Full set of themed + shared responsive Home image paths for a theme. */
+export function buildHomeThemeRequiredPaths(theme: HomeThemeSpec): string[] {
+  const paths: string[] = [];
+  for (const stem of HOME_THEMED_STEMS) {
+    paths.push(...buildHomeStemResponsivePaths(theme.imageBasePath, stem));
+  }
+  for (const stem of HOME_SHARED_STEMS) {
+    paths.push(...buildHomeStemResponsivePaths("/images/home", stem));
+  }
+  return paths;
+}
+
 export interface HomeThemePictureNodeLike {
   getAttribute(name: string): string | null;
   querySelector(selector: string): {
@@ -391,4 +426,231 @@ export function applyHomeThemeToDocument(
     updated++;
   }
   return updated;
+}
+
+export function parseCachedHomeThemeSlugs(
+  raw: string | null | undefined,
+): string[] {
+  if (!raw) {
+    return [];
+  }
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,\s]+/)) {
+    const slug = part.trim().toLowerCase();
+    if (!slug || seen.has(slug)) {
+      continue;
+    }
+    seen.add(slug);
+    slugs.push(slug);
+  }
+  return slugs;
+}
+
+export function formatCachedHomeThemeSlugs(
+  slugs: Iterable<string>,
+): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of slugs) {
+    const slug = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (!slug || seen.has(slug)) {
+      continue;
+    }
+    seen.add(slug);
+    out.push(slug);
+  }
+  return out.join(",");
+}
+
+export interface HomeImageWarmCandidate {
+  complete?: boolean;
+  naturalWidth?: number;
+  currentSrc?: string;
+  src?: string;
+  getAttribute?(name: string): string | null;
+}
+
+/**
+ * Collects the `/images/home/*` URLs of already-displayed Home images so a
+ * first visit can warm bytes that loaded before the Service Worker took
+ * control. Only successfully decoded images are included.
+ */
+export function collectLoadedHomeImageUrls(
+  images: Iterable<HomeImageWarmCandidate>,
+  origin: string = "https://placeholder.invalid",
+): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  let expectedOrigin = "";
+  try {
+    expectedOrigin = new URL(origin).origin;
+  } catch {
+    expectedOrigin = "";
+  }
+  const add = (raw: string | null | undefined): void => {
+    if (!raw) {
+      return;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw, origin);
+    } catch {
+      return;
+    }
+    if (expectedOrigin && parsed.origin !== expectedOrigin) {
+      return;
+    }
+    const pathname = parsed.pathname;
+    if (!pathname.startsWith("/images/home/") || seen.has(pathname)) {
+      return;
+    }
+    seen.add(pathname);
+    urls.push(pathname);
+  };
+  for (const img of images) {
+    if (!img?.complete || !(img.naturalWidth && img.naturalWidth > 0)) {
+      continue;
+    }
+    add(img.currentSrc);
+    add(img.getAttribute?.("src") ?? img.src);
+  }
+  return urls;
+}
+
+export interface HomeCachedAssetEntry {
+  readonly pathname: string;
+  readonly revision?: string | null;
+  readonly schema?: string | null;
+}
+
+export type HomeCachedAssetInput = string | HomeCachedAssetEntry;
+
+export interface HomeThemeCacheVerificationContext {
+  /**
+   * Current catalog revisions keyed by logical path. Pass `null` when the
+   * current revision is unknown so cached coverage cannot be confirmed.
+   */
+  readonly revisions?: Readonly<Record<string, string>> | null;
+  readonly schemaVersion?: number | string | null;
+}
+
+/** Parses a Cache Storage key into pathname + revision/schema metadata. */
+export function parseHomeCachedAssetKey(
+  rawKey: string,
+): HomeCachedAssetEntry | null {
+  if (typeof rawKey !== "string" || !rawKey) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawKey, "https://placeholder.invalid");
+    return {
+      pathname: parsed.pathname,
+      revision: parsed.searchParams.get("__ygo_static_rev"),
+      schema: parsed.searchParams.get("__ygo_static_schema"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHomeCachedAsset(
+  input: HomeCachedAssetInput,
+): HomeCachedAssetEntry | null {
+  if (typeof input === "string") {
+    if (!input) {
+      return null;
+    }
+    if (input.includes("?") || input.includes("://")) {
+      return parseHomeCachedAssetKey(input);
+    }
+    return { pathname: input };
+  }
+  if (
+    input &&
+    typeof input === "object" &&
+    typeof input.pathname === "string" &&
+    input.pathname
+  ) {
+    return input;
+  }
+  return null;
+}
+
+/**
+ * True when every themed + shared Home picture stem has its full responsive
+ * variant set cached. When revision context is provided each entry must match
+ * the current catalog revision/schema; `revisions: null` is unconfirmable.
+ */
+export function isHomeThemeCached(
+  theme: HomeThemeSpec,
+  cachedAssets: Iterable<HomeCachedAssetInput>,
+  context: HomeThemeCacheVerificationContext = {},
+): boolean {
+  if (context.revisions === null) {
+    return false;
+  }
+  const entries: HomeCachedAssetEntry[] = [];
+  for (const input of cachedAssets) {
+    const normalized = normalizeHomeCachedAsset(input);
+    if (normalized) {
+      entries.push(normalized);
+    }
+  }
+  const requireRevision = context.revisions !== undefined;
+  const expectedRevisions = context.revisions ?? {};
+  const expectedSchema =
+    context.schemaVersion !== undefined && context.schemaVersion !== null
+      ? String(context.schemaVersion)
+      : null;
+  for (const requiredPath of buildHomeThemeRequiredPaths(theme)) {
+    const expectedRevision = requireRevision
+      ? expectedRevisions[requiredPath]
+      : null;
+    if (
+      requireRevision &&
+      (typeof expectedRevision !== "string" || !expectedRevision)
+    ) {
+      return false;
+    }
+    const matched = entries.some((entry) => {
+      if (entry.pathname !== requiredPath) {
+        return false;
+      }
+      if (requireRevision && entry.revision !== expectedRevision) {
+        return false;
+      }
+      if (expectedSchema && entry.schema !== expectedSchema) {
+        return false;
+      }
+      return true;
+    });
+    if (!matched) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findCachedHomeTheme(
+  themes: readonly HomeThemeSpec[] = HOME_THEMES,
+  cachedAssets: Iterable<HomeCachedAssetInput> = [],
+  preferredSlug?: string | null,
+  context: HomeThemeCacheVerificationContext = {},
+): HomeThemeSpec | null {
+  const entries = Array.from(cachedAssets);
+  const preferred = findHomeThemeBySlug(preferredSlug);
+  if (
+    preferred &&
+    themes.some((theme) => theme.slug === preferred.slug) &&
+    isHomeThemeCached(preferred, entries, context)
+  ) {
+    return preferred;
+  }
+  for (const theme of themes) {
+    if (isHomeThemeCached(theme, entries, context)) {
+      return theme;
+    }
+  }
+  return null;
 }

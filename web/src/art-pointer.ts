@@ -1,23 +1,11 @@
-export interface ManifestArtPointer {
-  chunk_id: number;
-  offset: number;
-  length: number;
-}
-
-export interface AssetManifest {
-  version: number;
-  card_count: number;
-  archetype_count: number;
-  chunk_count: number;
-  art_pointers?: Record<string, ManifestArtPointer>;
-}
-
 export const MAX_CARDS_PER_SECOND = 15;
 export const RATE_LIMIT_WINDOW_MS = 1000;
 export const MIN_REQUEST_SPACING_MS = 67; // ceil(1000 / 15) = 67ms -> strictly <= 15 cards/sec
 export const MAX_PAGE_DOWNLOAD_CARDS = 256;
 export const HERO_GATE_MAX_WAIT_MS = 1200;
-export const ARTWORK_CACHE_STORAGE_NAME = "ygo-ygoprodeck-artwork-v1";
+// URL-only hint for previously settled artwork so revisiting cards can assign
+// `src`/`href` immediately. Image bytes are never stored here or in Cache
+// Storage: YGOPro images are served directly by the browser HTTP cache.
 export const ARTWORK_LOCAL_STORAGE_KEY = "ygo-ygoprodeck-cached-urls-v1";
 
 export const ArtworkPriority = {
@@ -45,7 +33,6 @@ export interface RateLimiterTelemetry {
   cancelledCount: number;
   cacheHits: number;
   memoryCacheHits: number;
-  persistentCacheHits: number;
   memoryCacheSize: number;
   fallbackCount: number;
   inWindowCount: number;
@@ -140,16 +127,6 @@ function promoteSvgHeroImagePriority(url: string): void {
   document.head.appendChild(link);
 }
 
-function isValidCachedArtworkResponse(response: Response | undefined): boolean {
-  if (!response) return false;
-  if (response.type === "opaque") return true;
-  const contentType = response.headers.get("content-type") || "";
-  if (contentType.startsWith("text/plain")) return false;
-  return (
-    response.ok && (contentType.startsWith("image/") || contentType === "")
-  );
-}
-
 /**
  * Returns the cropped card artwork URL on `images.ygoprodeck.com`.
  */
@@ -171,17 +148,6 @@ export function resolveYgoProDeckFullUrl(cardId: number): string | null {
   return `https://images.ygoprodeck.com/images/cards/${cardId}.jpg`;
 }
 
-/**
- * Resolves the remote `images.ygoprodeck.com` cropped artwork URL for a card ID.
- */
-export function resolveCardArtSliceUrl(
-  cardId: number,
-  _chunkId = 0,
-  _offset = 0,
-  _length = 0,
-): string | null {
-  return resolveYgoProDeckCroppedUrl(cardId);
-}
 
 /**
  * Strict 15 cards/second rate limiter governing all artwork requests to `images.ygoprodeck.com`.
@@ -199,7 +165,6 @@ export class YgoProDeckRateLimiter {
   private queuedTasks = new Map<string, QueuedArtworkTask>();
   private inFlightUrls = new Map<string, InFlightArtworkEntry>();
   private completedUrls = new Set<string>();
-  private sessionMarkedUrls = new Set<string>();
   private memoryCache = new Map<string, string>();
   private elementCleanup = new WeakMap<Element, () => void>();
   private elementTaskUrl = new WeakMap<Element, string>();
@@ -218,7 +183,6 @@ export class YgoProDeckRateLimiter {
   private cancelledCount = 0;
   private cacheHits = 0;
   private memoryCacheHits = 0;
-  private persistentCacheHits = 0;
   private fallbackCount = 0;
   private heroGateBlockedCount = 0;
   private readonly minSpacingMs: number;
@@ -235,8 +199,11 @@ export class YgoProDeckRateLimiter {
   }
 
   private hydrateFromPersistentStorage(): void {
-    const localHydrated = new Set<string>();
-    // 1. Synchronous hydration from localStorage so cached cards have 0ms wait even on initial render
+    // Hydrate URL hints synchronously from localStorage so previously loaded
+    // cards can assign `src`/`href` with 0ms wait. The browser HTTP cache is the
+    // authoritative byte cache; if a hinted URL fails to load (for example after
+    // HTTP cache eviction while offline), the element error handler clears the
+    // hint and falls back gracefully.
     try {
       if (typeof localStorage !== "undefined") {
         const raw = localStorage.getItem(ARTWORK_LOCAL_STORAGE_KEY);
@@ -247,7 +214,6 @@ export class YgoProDeckRateLimiter {
               if (typeof url === "string" && url.length > 0) {
                 this.completedUrls.add(url);
                 this.memoryCache.set(url, url);
-                localHydrated.add(url);
               }
             }
           }
@@ -255,60 +221,6 @@ export class YgoProDeckRateLimiter {
       }
     } catch {
       // Ignore storage access errors in restricted contexts
-    }
-
-    // 2. Asynchronous hydration & reconciliation with CacheStorage (`ygo-ygoprodeck-artwork-v1`)
-    try {
-      if (typeof caches !== "undefined") {
-        void caches
-          .open(ARTWORK_CACHE_STORAGE_NAME)
-          .then(async (cache) => {
-            const requests = await cache.keys();
-            const validInCacheStorage = new Set<string>();
-            let changed = false;
-
-            await Promise.all(
-              requests.map(async (req) => {
-                const resp = await cache.match(req);
-                if (!isValidCachedArtworkResponse(resp)) {
-                  await cache.delete(req);
-                  if (this.completedUrls.delete(req.url)) {
-                    this.memoryCache.delete(req.url);
-                    changed = true;
-                  }
-                  return;
-                }
-                if (req.url) {
-                  validInCacheStorage.add(req.url);
-                  if (!this.memoryCache.has(req.url)) {
-                    this.completedUrls.add(req.url);
-                    this.memoryCache.set(req.url, req.url);
-                    changed = true;
-                  }
-                }
-              }),
-            );
-
-            // Prune any stale localStorage URLs that are no longer present in CacheStorage
-            for (const url of localHydrated) {
-              if (
-                !validInCacheStorage.has(url) &&
-                !this.sessionMarkedUrls.has(url)
-              ) {
-                this.completedUrls.delete(url);
-                this.memoryCache.delete(url);
-                changed = true;
-              }
-            }
-
-            if (changed) {
-              this.persistCachedUrlsToLocalStorage();
-            }
-          })
-          .catch(() => {});
-      }
-    } catch {
-      // Ignore CacheStorage errors
     }
   }
 
@@ -350,7 +262,6 @@ export class YgoProDeckRateLimiter {
 
   public markCached(url: string, resolvedUrl = url): void {
     if (!url) return;
-    this.sessionMarkedUrls.add(url);
     this.completedUrls.add(url);
     this.memoryCache.set(url, resolvedUrl);
     this.persistCachedUrlsToLocalStorage();
@@ -373,8 +284,7 @@ export class YgoProDeckRateLimiter {
   }
 
   private getElementPriority(el: Element): ArtworkPriorityLevel {
-    const isVisible = this.elementVisibility.get(el) ?? true;
-    return resolveElementArtworkPriority(el, isVisible);
+    return resolveElementArtworkPriority(el, this.isElementVisible(el));
   }
 
   private recomputeTaskPriority(task: QueuedArtworkTask): ArtworkPriorityLevel {
@@ -550,13 +460,10 @@ export class YgoProDeckRateLimiter {
     return this.getNextWaitMs(now);
   }
 
-  private setElementArtworkState(
-    el: Element,
-    state: ArtworkLoadingState,
-  ): void {
-    if (el.getAttribute("data-artwork-state") !== state) {
-      el.setAttribute("data-artwork-state", state);
-    }
+  private resolveElementWrappers(el: Element): {
+    wrap: Element | null;
+    svg: Element | null;
+  } {
     let wrappers = this.elementWrappers.get(el);
     if (
       !wrappers ||
@@ -573,13 +480,41 @@ export class YgoProDeckRateLimiter {
         this.elementWrappers.set(el, wrappers);
       }
     }
-    const { wrap, svg } = wrappers;
+    return wrappers;
+  }
+
+  private setElementArtworkState(
+    el: Element,
+    state: ArtworkLoadingState,
+  ): void {
+    if (el.getAttribute("data-artwork-state") !== state) {
+      el.setAttribute("data-artwork-state", state);
+    }
+    const { wrap, svg } = this.resolveElementWrappers(el);
     if (wrap && wrap.getAttribute("data-artwork-state") !== state) {
       wrap.setAttribute("data-artwork-state", state);
     }
     if (svg && svg.getAttribute("data-artwork-state") !== state) {
       svg.setAttribute("data-artwork-state", state);
     }
+  }
+
+  private setElementArtworkVisibility(el: Element, visible: boolean): void {
+    const value = visible ? "true" : "false";
+    if (el.getAttribute("data-artwork-visible") !== value) {
+      el.setAttribute("data-artwork-visible", value);
+    }
+    const { wrap, svg } = this.resolveElementWrappers(el);
+    if (wrap && wrap.getAttribute("data-artwork-visible") !== value) {
+      wrap.setAttribute("data-artwork-visible", value);
+    }
+    if (svg && svg.getAttribute("data-artwork-visible") !== value) {
+      svg.setAttribute("data-artwork-visible", value);
+    }
+  }
+
+  private isElementVisible(el: Element): boolean {
+    return this.elementVisibility.get(el) ?? true;
   }
 
   private cleanupElementListeners(el: Element): void {
@@ -800,48 +735,11 @@ export class YgoProDeckRateLimiter {
       return;
     }
     task.cacheCheckStarted = true;
-    const { url } = task;
-    if (typeof caches === "undefined" || this.isCached(url)) {
-      task.cacheCheckSettled = true;
-      this.schedulePumpQueue();
-      return;
-    }
-    void caches
-      .open(ARTWORK_CACHE_STORAGE_NAME)
-      .then((cache) => cache.match(url))
-      .then((match) => {
-        if (!isValidCachedArtworkResponse(match) || !match) {
-          task.cacheCheckSettled = true;
-          this.schedulePumpQueue();
-          return;
-        }
-        const resolvedUrl = match.headers.get("x-ygo-cached-url") || url;
-        this.completedUrls.add(url);
-        this.memoryCache.set(url, resolvedUrl);
-        this.persistCachedUrlsToLocalStorage();
-
-        // Bypass the rate limiter immediately (0ms wait, 0 tokens consumed)
-        const hitTask = this.queuedTasks.get(url);
-        if (hitTask) {
-          this.queuedTasks.delete(url);
-          this.cacheHits += 1;
-          this.persistentCacheHits += 1;
-          for (const el of hitTask.elements) {
-            if (this.elementTaskUrl.get(el) === url) {
-              this.elementTaskUrl.delete(el);
-            }
-            if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
-              this.applyResolvedArtworkToElement(el, url, resolvedUrl);
-            }
-          }
-          this.notifyIdleWaiters();
-        }
-        this.schedulePumpQueue();
-      })
-      .catch(() => {
-        task.cacheCheckSettled = true;
-        this.schedulePumpQueue();
-      });
+    // No Cache Storage inspection: YGOPro artwork bytes are loaded through the
+    // browser HTTP cache. Previously settled URLs are already handled by the
+    // synchronous localStorage URL-hint fast path in `scheduleElement`.
+    task.cacheCheckSettled = true;
+    this.schedulePumpQueue();
   }
 
   private attachElementToInFlightFetch(
@@ -974,6 +872,7 @@ export class YgoProDeckRateLimiter {
   public setElementVisibility(el: Element, isVisible: boolean): void {
     const prev = this.elementVisibility.get(el);
     this.elementVisibility.set(el, isVisible);
+    this.setElementArtworkVisibility(el, isVisible);
 
     const url = el.getAttribute("data-artwork-url") || "";
     if (!url || !el.isConnected) {
@@ -984,6 +883,18 @@ export class YgoProDeckRateLimiter {
     if (existingTask?.elements.has(el)) {
       const prevPriority = existingTask.priority;
       const nextPriority = this.recomputeTaskPriority(existingTask);
+      const inFlightForUrl = this.inFlightUrls.get(url);
+      const elementInFlight = Boolean(inFlightForUrl?.elements.has(el));
+      if (nextPriority >= ArtworkPriority.TileDeferred) {
+        if (
+          !elementInFlight &&
+          el.getAttribute("data-artwork-state") === "loading"
+        ) {
+          this.resetElementToFallbackPlaceholder(el, "placeholder");
+        }
+      } else if (el.getAttribute("data-artwork-state") === "placeholder") {
+        this.setElementArtworkState(el, "loading");
+      }
       if (
         nextPriority < ArtworkPriority.TileDeferred &&
         !existingTask.cacheCheckStarted
@@ -1016,6 +927,7 @@ export class YgoProDeckRateLimiter {
     }
     const url = el.getAttribute("data-artwork-url") || "";
     const cardId = el.getAttribute("data-card-id") || "";
+    this.setElementArtworkVisibility(el, this.isElementVisible(el));
 
     if (!url) {
       this.cleanupElementListeners(el);
@@ -1073,6 +985,8 @@ export class YgoProDeckRateLimiter {
     }
 
     const priority = this.getElementPriority(el);
+    const deferredPlaceholderState: ArtworkLoadingState =
+      priority >= ArtworkPriority.TileDeferred ? "placeholder" : "loading";
 
     // 2. In-Flight Coalescing: check before resetting so already-attached elements keep their active fetch
     const inFlightState = this.inFlightUrls.get(url);
@@ -1095,10 +1009,10 @@ export class YgoProDeckRateLimiter {
     if (existingTask) {
       if (existingTask.elements.has(el)) {
         this.recomputeTaskPriority(existingTask);
-        this.setElementArtworkState(el, "loading");
+        this.setElementArtworkState(el, deferredPlaceholderState);
       } else {
         this.cleanupElementListeners(el);
-        this.resetElementToFallbackPlaceholder(el, "loading");
+        this.resetElementToFallbackPlaceholder(el, deferredPlaceholderState);
         existingTask.elements.add(el);
         this.elementTaskUrl.set(el, url);
         this.cacheHits += 1;
@@ -1117,14 +1031,14 @@ export class YgoProDeckRateLimiter {
       }
     } else {
       this.cleanupElementListeners(el);
-      this.resetElementToFallbackPlaceholder(el, "loading");
+      this.resetElementToFallbackPlaceholder(el, deferredPlaceholderState);
       const isDeferred = priority >= ArtworkPriority.TileDeferred;
       const newTask: QueuedArtworkTask = {
         url,
         elements: new Set([el]),
         priority,
         cacheCheckStarted: false,
-        cacheCheckSettled: !isDeferred && typeof caches === "undefined",
+        cacheCheckSettled: true,
       };
       this.elementTaskUrl.set(el, url);
       this.queuedTasks.set(url, newTask);
@@ -1272,6 +1186,37 @@ export class YgoProDeckRateLimiter {
       this.notifyIdleWaiters();
     }
 
+    // Offline fast-fallback: known/hinted URLs already bypassed the queue above
+    // and let the browser serve them from the HTTP cache best-effort. Uncached
+    // URLs fall back to `data-fallback-src` without issuing network requests.
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      let settledOffline = false;
+      for (const [url, task] of Array.from(this.queuedTasks.entries())) {
+        if (task.priority >= ArtworkPriority.TileDeferred) {
+          continue;
+        }
+        if (!task.cacheCheckSettled) {
+          continue;
+        }
+        this.queuedTasks.delete(url);
+        settledOffline = true;
+        for (const el of task.elements) {
+          if (this.elementTaskUrl.get(el) === url) {
+            this.elementTaskUrl.delete(el);
+          }
+          if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
+            this.cleanupElementListeners(el);
+            this.fallbackCount += 1;
+            this.resetElementToFallbackPlaceholder(el, "fallback");
+          }
+        }
+      }
+      if (settledOffline) {
+        this.notifyIdleWaiters();
+      }
+      return;
+    }
+
     // Select highest-priority settled active task (Hero 0 -> Hover 1 -> Browse 2 -> TileVisible 3).
     // TileDeferred (4) tasks stay parked until promoted by IntersectionObserver / visibility.
     let nextTask: QueuedArtworkTask | undefined;
@@ -1369,7 +1314,6 @@ export class YgoProDeckRateLimiter {
       cancelledCount: this.cancelledCount,
       cacheHits: this.cacheHits,
       memoryCacheHits: this.memoryCacheHits,
-      persistentCacheHits: this.persistentCacheHits,
       memoryCacheSize: this.memoryCache.size,
       fallbackCount: this.fallbackCount,
       inWindowCount: this.dispatchTimestamps.length,

@@ -2,9 +2,12 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
+import type { OutputBundle } from "rollup";
 import { defineConfig, type Plugin } from "vite";
+import { createPwaServiceWorkerPlugin } from "./scripts/pwa-build";
 
 const CANONICAL_DATA_DIR = path.resolve(__dirname, "public/data");
+const PUBLIC_DIR = path.resolve(__dirname, "public");
 const PKG_WASM_PATH = path.resolve(__dirname, "src/pkg/ygo_psct_wasm_bg.wasm");
 const DIST_DIR = path.resolve(__dirname, "dist");
 const fileBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
@@ -228,8 +231,65 @@ function precompressDistZstdAssets(): void {
   }
 }
 
-function resolveDataFilePath(relPath: string): string | null {
+const DIST_JUNK_NAMES: ReadonlySet<string> = new Set([
+  ".DS_Store",
+  "Thumbs.db",
+]);
+
+export function removeDistJunkFiles(dir: string): void {
+  if (!fs.existsSync(dir)) {
+    return;
+  }
+  for (const name of fs.readdirSync(dir)) {
+    const abs = path.join(dir, name);
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      removeDistJunkFiles(abs);
+      continue;
+    }
+    if (DIST_JUNK_NAMES.has(name) || name.startsWith("._")) {
+      fs.rmSync(abs, { force: true });
+    }
+  }
+}
+
+/**
+ * The WASM glue contains a legacy default `new URL('ygo_psct_wasm_bg.wasm',
+ * import.meta.url)` branch that Vite emits as raw `assets/ygo_psct_wasm_bg-*.wasm`.
+ * The app always initializes WASM from the hashed `.wasm.zst` sidecar
+ * (`initWasm({ module_or_path: wasmModule })`), so the raw binary is dead
+ * payload. Drop it from the bundle while keeping the `.zst` sidecar.
+ */
+export function stripRedundantRawWasmAssets(bundle: OutputBundle): void {
+  for (const key of Object.keys(bundle)) {
+    const output = bundle[key];
+    if (output?.type !== "asset") {
+      continue;
+    }
+    if (/\.wasm$/i.test(output.fileName) && !/\.wasm\.zst$/i.test(output.fileName)) {
+      delete bundle[key];
+    }
+  }
+}
+
+export function isServableDataAssetRelPath(relPath: string): boolean {
   if (!relPath || relPath.includes("..")) {
+    return false;
+  }
+  // Build/CI metadata and host junk files must never be served from the runtime
+  // /data/* path; production dist excludes them and dev/preview match prod.
+  if (relPath === "manifest.json" || relPath === "manifest.json.zst") {
+    return false;
+  }
+  const segments = relPath.split("/");
+  if (segments.some((segment) => !segment || segment.startsWith("."))) {
+    return false;
+  }
+  return true;
+}
+
+function resolveDataFilePath(relPath: string): string | null {
+  if (!isServableDataAssetRelPath(relPath)) {
     return null;
   }
   const candidate = path.resolve(CANONICAL_DATA_DIR, relPath);
@@ -248,6 +308,17 @@ function getCachedFileBuffer(filePath: string): Buffer {
   const buf = fs.readFileSync(filePath);
   fileBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf });
   return buf;
+}
+
+function sendDataNotFound(res: ServerResponse, method: string): void {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.statusCode = 404;
+  if (method === "HEAD") {
+    res.end();
+  } else {
+    res.end("Not found");
+  }
 }
 
 function handleDataMiddleware(
@@ -269,6 +340,10 @@ function handleDataMiddleware(
   const relPath = rawUrl.slice("/data/".length);
   if (relPath.endsWith(".zst")) {
     const baseRelPath = relPath.slice(0, -".zst".length);
+    if (!isServableDataAssetRelPath(baseRelPath)) {
+      sendDataNotFound(res, method);
+      return;
+    }
     const baseFilePath = resolveDataFilePath(baseRelPath);
     if (!baseFilePath) {
       next();
@@ -302,6 +377,10 @@ function handleDataMiddleware(
     return;
   }
 
+  if (!isServableDataAssetRelPath(relPath)) {
+    sendDataNotFound(res, method);
+    return;
+  }
   const filePath = resolveDataFilePath(relPath);
   if (!filePath) {
     next();
@@ -349,6 +428,87 @@ function handleDataMiddleware(
   }
 }
 
+function resolveExistingStaticFile(rawUrl: string): string | null {
+  let pathname = rawUrl;
+  try {
+    pathname = decodeURIComponent(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!pathname || pathname.includes("\0") || pathname.includes("..")) {
+    return null;
+  }
+  const rel = pathname.replace(/^\/+/, "");
+  for (const rootDir of [DIST_DIR, PUBLIC_DIR, __dirname]) {
+    const candidate = path.resolve(rootDir, rel);
+    if (
+      candidate !== rootDir &&
+      !candidate.startsWith(rootDir + path.sep)
+    ) {
+      continue;
+    }
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Keep looking in the remaining static roots.
+    }
+  }
+  return null;
+}
+
+export function isStaticAssetLikePath(rawUrl: string): boolean {
+  const pathname = rawUrl.split("?")[0];
+  if (!pathname.startsWith("/")) {
+    return false;
+  }
+  if (
+    pathname.startsWith("/@") ||
+    pathname.startsWith("/node_modules/") ||
+    pathname.startsWith("/src/") ||
+    pathname.startsWith("/__")
+  ) {
+    return false;
+  }
+  return pathname.startsWith("/assets/") || /\.[a-zA-Z0-9]+$/.test(pathname);
+}
+
+/**
+ * Vite's preview SPA fallback returns index.html with HTTP 200 for missing
+ * hashed assets. A stale shell then treats HTML as WASM/JS and fails with a
+ * confusing payload error. Return a real 404 for missing file-like assets so
+ * SPA navigation routes fall back to the shell while missing assets stay 404.
+ */
+export function handleMissingStaticAssetMiddleware(
+  req: IncomingMessage,
+  res: ServerResponse,
+  next: () => void,
+): void {
+  const method = req.method || "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    next();
+    return;
+  }
+  const rawUrl = req.url ? req.url.split("?")[0] : "";
+  if (!isStaticAssetLikePath(rawUrl)) {
+    next();
+    return;
+  }
+  if (rawUrl === "/sw.js" || resolveExistingStaticFile(rawUrl)) {
+    next();
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.statusCode = 404;
+  if (method === "HEAD") {
+    res.end();
+  } else {
+    res.end("Not found");
+  }
+}
+
 function handleSpaFallbackMiddleware(
   req: IncomingMessage,
   _res: ServerResponse,
@@ -382,6 +542,60 @@ function handleSpaFallbackMiddleware(
   next();
 }
 
+const DEV_SERVICE_WORKER_STUB = `// Service worker is disabled in Vite dev mode.
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.registration.unregister());
+});
+`;
+
+export function handleServiceWorkerMiddleware(
+  devMode: boolean,
+): (req: IncomingMessage, res: ServerResponse, next: () => void) => void {
+  return (req, res, next) => {
+    const method = req.method || "GET";
+    if (method !== "GET" && method !== "HEAD") {
+      next();
+      return;
+    }
+    const rawUrl = req.url ? req.url.split("?")[0] : "";
+    if (rawUrl !== "/sw.js") {
+      next();
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    if (devMode) {
+      const buf = Buffer.from(DEV_SERVICE_WORKER_STUB, "utf8");
+      res.statusCode = 200;
+      res.setHeader("Content-Length", String(buf.byteLength));
+      if (method === "HEAD") {
+        res.end();
+      } else {
+        res.end(buf);
+      }
+      return;
+    }
+    const swPath = path.resolve(DIST_DIR, "sw.js");
+    if (!fs.existsSync(swPath) || !fs.statSync(swPath).isFile()) {
+      res.statusCode = 404;
+      res.end("// Service worker has not been generated yet.");
+      return;
+    }
+    const buf = getCachedFileBuffer(swPath);
+    res.statusCode = 200;
+    res.setHeader("Service-Worker-Allowed", "/");
+    res.setHeader("Content-Length", String(buf.byteLength));
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(buf);
+    }
+  };
+}
+
 function ygoStaticDataPlugin(): Plugin {
   return {
     name: "ygo-static-data-plugin",
@@ -395,15 +609,20 @@ function ygoStaticDataPlugin(): Plugin {
         ensureZstdSidecar(PKG_WASM_PATH);
       }
       precompressDistZstdAssets();
+      removeDistJunkFiles(DIST_DIR);
     },
     configureServer(server) {
+      server.middlewares.use(handleServiceWorkerMiddleware(true));
       server.middlewares.use(handleStaticWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
+      server.middlewares.use(handleMissingStaticAssetMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },
     configurePreviewServer(server) {
+      server.middlewares.use(handleServiceWorkerMiddleware(false));
       server.middlewares.use(handleStaticWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
+      server.middlewares.use(handleMissingStaticAssetMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },
   };
@@ -415,6 +634,7 @@ function inlineCriticalHomeCssPlugin(): Plugin {
     apply: "build",
     enforce: "post",
     generateBundle(_options, bundle) {
+      stripRedundantRawWasmAssets(bundle);
       const htmlAsset = bundle["index.html"];
       if (htmlAsset?.type !== "asset") {
         return;
@@ -460,7 +680,11 @@ export default defineConfig({
   base: "/",
   publicDir: "public",
   assetsInclude: ["**/*.zst"],
-  plugins: [ygoStaticDataPlugin(), inlineCriticalHomeCssPlugin()],
+  plugins: [
+    ygoStaticDataPlugin(),
+    inlineCriticalHomeCssPlugin(),
+    createPwaServiceWorkerPlugin(),
+  ],
   server: {
     port: 8080,
     strictPort: false,

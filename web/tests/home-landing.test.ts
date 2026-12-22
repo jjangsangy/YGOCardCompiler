@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import {
   ANIMATED_SCREENSHOT_BUDGETS,
   applyScrollAndSelection,
@@ -48,11 +49,20 @@ import {
 import {
   applyHomeThemeToDocument,
   buildHomePictureAttrs,
+  buildHomeThemeRequiredPaths,
+  collectLoadedHomeImageUrls,
   DEFAULT_HOME_THEME_SLUG,
+  findCachedHomeTheme,
   findHomeThemeBySlug,
+  formatCachedHomeThemeSlugs,
   getDefaultHomeTheme,
+  HOME_SHARED_STEMS,
+  HOME_THEME_CACHE_RELEASE_STORAGE_KEY,
   HOME_THEMED_STEMS,
   HOME_THEMES,
+  isHomeThemeCached,
+  parseCachedHomeThemeSlugs,
+  parseHomeCachedAssetKey,
   pickRandomHomeTheme,
 } from "../src/home-themes.ts";
 
@@ -966,6 +976,52 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
   });
 
+  it("keeps loader Retry and Back to Home buttons on one shared geometry contract", () => {
+    const loaderCss = fs.readFileSync(
+      path.join(WEB_DIR, "styles/loader.css"),
+      "utf8",
+    );
+    const retryTag = html.match(
+      /<button[^>]*id="app-loader-retry-btn"[^>]*>/i,
+    )?.[0];
+    const homeTag = html.match(
+      /<a[^>]*id="app-loader-home-link"[^>]*>/i,
+    )?.[0];
+    assert.ok(retryTag && homeTag, "expected both loader error actions");
+    assert.ok(
+      retryTag.includes("app-loader-error-action") &&
+        homeTag.includes("app-loader-error-action"),
+      "both loader error actions must share the app-loader-error-action class",
+    );
+    assert.equal(
+      homeTag.includes("filter-chip"),
+      false,
+      "Back to Home must not reuse the unrelated filter-chip pill styling",
+    );
+    assert.ok(
+      homeTag.includes("app-loader-error-secondary") &&
+        retryTag.includes("primary-btn"),
+      "Retry must remain primary and Back to Home must use the shared secondary action style",
+    );
+    for (const prop of [
+      "height: 2.25rem;",
+      "min-height: 2.25rem;",
+      "margin: 0;",
+      "padding: 0.5rem 0.95rem;",
+      "border-radius: 8px;",
+      "appearance: none;",
+      "-webkit-appearance: none;",
+      "font-family: inherit;",
+      "font-size: 0.82rem;",
+      "line-height: 1.25;",
+    ]) {
+      assert.ok(
+        loaderCss.includes(prop),
+        `loader.css shared error action contract missing ${prop}`,
+      );
+    }
+  });
+
   it("lets users click outside #app-loader or press Escape to return to Home while loading continues in the background", () => {
     assert.ok(
       mainTs.includes("export function dismissLoaderToHome") &&
@@ -1020,7 +1076,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       "SVG emblem titles must use YGO Card Compiler",
     );
     assert.ok(
-      appRs.includes('h1 { "YGO Card Compiler" }') &&
+      appRs.includes('h1 { class: "brand-title", "YGO Card Compiler" }') &&
         appRs.includes('alt: "YGO Card Compiler logo"') &&
         appRs.includes(
           'placeholder: "Search cards by name (click to open Card Browser)..."',
@@ -3783,6 +3839,300 @@ describe("multi-theme randomized homepage showcase (home-themes.ts + index.html 
       assert.equal(rec["img:srcset"], expected.webpSrcset);
       assert.equal(rec["img:alt"], expected.alt);
     }
+  });
+
+  it("collects only loaded /images/home/* URLs and detects fully cached themes including shared assets", () => {
+    const theme = findHomeThemeBySlug("sky-striker-raye");
+    assert.ok(theme);
+    const urls = collectLoadedHomeImageUrls(
+      [
+        {
+          complete: true,
+          naturalWidth: 1600,
+          currentSrc:
+            "http://localhost:8080/images/home/sky-striker-raye/effect-breakdown.avif",
+          getAttribute: () =>
+            "/images/home/sky-striker-raye/effect-breakdown.webp",
+        },
+        {
+          complete: false,
+          naturalWidth: 0,
+          currentSrc: "/images/home/dragoon/effect-breakdown.avif",
+        },
+        {
+          complete: true,
+          naturalWidth: 1,
+          currentSrc: "https://example.com/images/home/other.webp",
+        },
+        {
+          complete: true,
+          naturalWidth: 1600,
+          currentSrc:
+            "http://localhost:8080/images/home/sky-striker-raye/effect-breakdown.avif",
+          getAttribute: () =>
+            "/images/home/sky-striker-raye/effect-breakdown.webp",
+        },
+      ],
+      "http://localhost:8080",
+    );
+    assert.deepEqual(urls, [
+      "/images/home/sky-striker-raye/effect-breakdown.avif",
+      "/images/home/sky-striker-raye/effect-breakdown.webp",
+    ]);
+
+    const cachedPaths = buildHomeThemeRequiredPaths(theme);
+    assert.equal(cachedPaths.length, HOME_THEMED_STEMS.length * 4 + 2 + HOME_SHARED_STEMS.length * 4);
+    assert.equal(isHomeThemeCached(theme, cachedPaths), true);
+    assert.equal(
+      isHomeThemeCached(findHomeThemeBySlug("dragoon") as NonNullable<typeof theme>, cachedPaths),
+      false,
+    );
+    assert.equal(findCachedHomeTheme(HOME_THEMES, cachedPaths)?.slug, theme.slug);
+    assert.equal(
+      isHomeThemeCached(
+        theme,
+        cachedPaths.filter((pathname) => !pathname.includes("custom-studio")),
+      ),
+      false,
+      "missing shared Home assets must prevent declaring the theme fully cached",
+    );
+    assert.equal(
+      isHomeThemeCached(
+        theme,
+        cachedPaths.filter((pathname) => !pathname.endsWith("-800w.avif")),
+      ),
+      false,
+      "missing responsive variants must prevent declaring the theme fully cached",
+    );
+    assert.equal(
+      isHomeThemeCached(
+        theme,
+        cachedPaths.filter((pathname) => !pathname.includes("effect-breakdown-3200w")),
+      ),
+      false,
+      "missing HiDPI wide variants must prevent declaring the theme fully cached",
+    );
+
+    const currentRevisions: Record<string, string> = {};
+    for (const pathname of cachedPaths) {
+      currentRevisions[pathname] = "0123456789abcdef";
+    }
+    const currentEntries = cachedPaths.map((pathname) => ({
+      pathname,
+      revision: "0123456789abcdef",
+      schema: "1",
+    }));
+    const staleEntries = cachedPaths.map((pathname) => ({
+      pathname,
+      revision: "deadbeef00000000",
+      schema: "1",
+    }));
+    assert.equal(
+      isHomeThemeCached(theme, currentEntries, {
+        revisions: currentRevisions,
+        schemaVersion: 1,
+      }),
+      true,
+    );
+    assert.equal(
+      isHomeThemeCached(theme, staleEntries, {
+        revisions: currentRevisions,
+        schemaVersion: 1,
+      }),
+      false,
+      "stale-revision cache entries must not count as current offline coverage",
+    );
+    assert.equal(
+      isHomeThemeCached(theme, currentEntries, {
+        revisions: currentRevisions,
+        schemaVersion: 2,
+      }),
+      false,
+      "stale-schema cache entries must not count as current offline coverage",
+    );
+    assert.equal(
+      isHomeThemeCached(theme, currentEntries, {
+        revisions: null,
+        schemaVersion: 1,
+      }),
+      false,
+      "unknown current revision cannot be confirmed as cached",
+    );
+    assert.equal(
+      findCachedHomeTheme(HOME_THEMES, staleEntries, theme.slug, {
+        revisions: currentRevisions,
+        schemaVersion: 1,
+      }),
+      null,
+    );
+    assert.deepEqual(
+      parseHomeCachedAssetKey(
+        `https://example.test${cachedPaths[0]}?__ygo_static_rev=abc123&__ygo_static_schema=1`,
+      ),
+      { pathname: cachedPaths[0], revision: "abc123", schema: "1" },
+    );
+    assert.deepEqual(
+      parseCachedHomeThemeSlugs("Mirrorjade, dragoon,,mirrorjade"),
+      ["mirrorjade", "dragoon"],
+    );
+    assert.equal(
+      formatCachedHomeThemeSlugs(["mirrorjade", "Dragoon", "mirrorjade"]),
+      "mirrorjade,dragoon",
+    );
+  });
+
+  it("selects a cached Home theme offline instead of rotating to an uncached theme", () => {
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    assert.ok(headMatch, "expected <head>");
+    const scriptMatch = headMatch[1].match(/<script>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch, "expected inline head theme script");
+    const script = scriptMatch[1];
+    const runHeadScript = (options: {
+      online: boolean;
+      sessionTheme?: string;
+      localTheme?: string;
+      cachedSlugs?: string;
+      releaseId?: string;
+      cachedReleaseId?: string;
+      search?: string;
+    }) => {
+      const session = new Map<string, string>();
+      const local = new Map<string, string>();
+      if (options.sessionTheme) {
+        session.set("ygo:home-theme", options.sessionTheme);
+      }
+      if (options.localTheme) {
+        local.set("ygo:home-theme", options.localTheme);
+      }
+      if (options.cachedSlugs) {
+        local.set("ygo:home-theme-cached", options.cachedSlugs);
+      }
+      if (options.cachedReleaseId) {
+        local.set(
+          HOME_THEME_CACHE_RELEASE_STORAGE_KEY,
+          options.cachedReleaseId,
+        );
+      }
+      const math = Object.assign(Object.create(Math) as Math, {
+        random: () => 0,
+      });
+      const context = {
+        location: { pathname: "/", search: options.search ?? "" },
+        navigator: { onLine: options.online },
+        document: {
+          documentElement: { dataset: {} as Record<string, string> },
+          querySelector: (selector: string) =>
+            selector === 'meta[name="ygo-pwa-release"]' && options.releaseId
+              ? {
+                  getAttribute: (name: string) =>
+                    name === "content" ? options.releaseId ?? null : null,
+                }
+              : null,
+          querySelectorAll: () => [],
+          createElement: () => ({ setAttribute: () => {} }),
+          head: { appendChild: () => {} },
+        },
+        window: {} as Record<string, unknown>,
+        sessionStorage: {
+          getItem: (key: string) => session.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            session.set(key, value);
+          },
+        },
+        localStorage: {
+          getItem: (key: string) => local.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            local.set(key, value);
+          },
+        },
+        URLSearchParams,
+        Math: math,
+      };
+      vm.runInNewContext(script, context, {
+        filename: "index-head-theme.js",
+      });
+      return {
+        dataset: context.document.documentElement.dataset,
+        session,
+        local,
+      };
+    };
+
+    const offlineKeepPrevious = runHeadScript({
+      online: false,
+      sessionTheme: "madolche-queen-tiaramisu",
+      cachedSlugs: "madolche-queen-tiaramisu",
+      releaseId: "release-current",
+      cachedReleaseId: "release-current",
+    });
+    assert.equal(
+      offlineKeepPrevious.dataset.homeTheme,
+      "madolche-queen-tiaramisu",
+      "offline reload must keep the cached previous theme instead of rotating",
+    );
+
+    const offlineFallbackToCached = runHeadScript({
+      online: false,
+      sessionTheme: "dragoon",
+      cachedSlugs: "mirrorjade",
+      releaseId: "release-current",
+      cachedReleaseId: "release-current",
+    });
+    assert.equal(
+      offlineFallbackToCached.dataset.homeTheme,
+      "mirrorjade",
+      "offline reload must pick a cached theme when the previous theme is not cached",
+    );
+
+    const offlineRequestedUncached = runHeadScript({
+      online: false,
+      sessionTheme: "dragoon",
+      cachedSlugs: "mirrorjade",
+      releaseId: "release-current",
+      cachedReleaseId: "release-current",
+      search: "?theme=endymion",
+    });
+    assert.equal(
+      offlineRequestedUncached.dataset.homeTheme,
+      "mirrorjade",
+      "offline uncached ?theme= must fall back to the cached theme",
+    );
+
+    const offlineStaleCachedRelease = runHeadScript({
+      online: false,
+      sessionTheme: "dragoon",
+      cachedSlugs: "mirrorjade",
+      releaseId: "release-current",
+      cachedReleaseId: "release-old",
+    });
+    assert.equal(
+      offlineStaleCachedRelease.dataset.homeTheme,
+      "dragoon",
+      "offline head script must not trust cached slugs confirmed for a stale release",
+    );
+
+    const offlineMissingReleaseMetadata = runHeadScript({
+      online: false,
+      sessionTheme: "dragoon",
+      cachedSlugs: "mirrorjade",
+      releaseId: "release-current",
+    });
+    assert.equal(
+      offlineMissingReleaseMetadata.dataset.homeTheme,
+      "dragoon",
+      "revision-unconfirmed cached slugs must not be prioritized offline",
+    );
+
+    const onlineRotates = runHeadScript({
+      online: true,
+      sessionTheme: "madolche-queen-tiaramisu",
+      cachedSlugs: "madolche-queen-tiaramisu",
+    });
+    assert.equal(
+      onlineRotates.dataset.homeTheme,
+      "dragoon",
+      "online visits must continue rotating away from the previous theme",
+    );
   });
 
   it("ships valid, in-budget AVIF + WebP static and 60fps animated screenshots for all 13 card themes", () => {

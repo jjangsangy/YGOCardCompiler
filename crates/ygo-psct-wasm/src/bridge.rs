@@ -10,6 +10,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadLocalPopularityWithCache, catch)]
     fn load_local_popularity_data_js() -> Result<js_sys::Promise, JsValue>;
 
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadCachedPopularityWithCache, catch)]
+    fn load_cached_local_popularity_data_js() -> Result<js_sys::Promise, JsValue>;
+
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = sleepMs, catch)]
     fn sleep_ms_js(ms: u32) -> Result<js_sys::Promise, JsValue>;
 
@@ -650,6 +653,12 @@ pub struct PopularityCachePayload {
 
 pub fn start_local_popularity_fetch() -> Option<js_sys::Promise> {
     load_local_popularity_data_js().ok()
+}
+
+/// Starts a read-only cached popularity probe that resolves `null` without any
+/// network request when Cache Storage does not already hold `popularity.bin`.
+pub fn start_cached_local_popularity_fetch() -> Option<js_sys::Promise> {
+    load_cached_local_popularity_data_js().ok()
 }
 
 pub async fn await_popularity_fetch(

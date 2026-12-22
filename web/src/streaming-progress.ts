@@ -11,11 +11,13 @@ export const FALLBACK_INDEX_RAW_BYTES = 5_600_000;
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd] as const;
 const MAX_ZSTD_FRAME_HEADER_BYTES = 18;
 
+export type StreamProgressSource = "idb-hit" | "cache-hit" | "network";
+
 export interface StreamProgress {
   loadedBytes: number;
   totalBytes: number;
   ratio: number;
-  source: "idb-hit" | "network";
+  source: StreamProgressSource;
   isEstimated: boolean;
 }
 
@@ -150,6 +152,7 @@ export async function readResponseBytesWithProgress(
   resp: Response,
   fallbackRawBytes: number,
   onProgress?: (progress: StreamProgress) => void,
+  source: StreamProgressSource = "network",
 ): Promise<ArrayBuffer> {
   const { totalBytes, isEstimated } = resolveExpectedStreamTotalBytes(
     resp.headers,
@@ -162,7 +165,7 @@ export async function readResponseBytesWithProgress(
       loadedBytes: buf.byteLength,
       totalBytes: Math.max(buf.byteLength, 1),
       ratio: 1,
-      source: "network",
+      source,
       isEstimated: false,
     });
     return buf;
@@ -173,6 +176,7 @@ export async function readResponseBytesWithProgress(
     totalBytes,
     isEstimated,
     onProgress,
+    source,
   );
   const reader = decodedStream.getReader();
   const chunks: Uint8Array[] = [];
@@ -326,6 +330,7 @@ export function createZstdAwareProgressStream(
   expectedTotalBytes: number,
   isEstimated: boolean,
   onProgress?: (progress: StreamProgress) => void,
+  source: StreamProgressSource = "network",
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let mode: "detecting" | "zstd" | "passthrough" = "detecting";
@@ -363,7 +368,7 @@ export function createZstdAwareProgressStream(
       loadedBytes,
       totalBytes: effectiveTotal,
       ratio: computeStreamRatio(loadedBytes, effectiveTotal, false),
-      source: "network",
+      source,
       isEstimated: estimated,
     });
     controller.enqueue(chunk);
@@ -461,7 +466,7 @@ export function createZstdAwareProgressStream(
           loadedBytes,
           totalBytes: Math.max(loadedBytes, 1),
           ratio: 1,
-          source: "network",
+          source,
           isEstimated: false,
         });
         controller.close();
@@ -485,12 +490,14 @@ export function createProgressReadableStream(
   expectedTotalBytes: number,
   isEstimated: boolean,
   onProgress?: (progress: StreamProgress) => void,
+  source: StreamProgressSource = "network",
 ): ReadableStream<Uint8Array> {
   return createZstdAwareProgressStream(
     body,
     expectedTotalBytes,
     isEstimated,
     onProgress,
+    source,
   );
 }
 
@@ -519,6 +526,14 @@ export interface WasmCompilerApi {
  * and falls back cleanly to `readResponseBytesWithProgress` + `WebAssembly.compile`
  * if streaming compilation is unsupported or rejects for any MIME/stream reason.
  */
+function isHtmlPayloadResponse(response: Response): boolean {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  return (
+    contentType.startsWith("text/html") ||
+    contentType.startsWith("application/xhtml+xml")
+  );
+}
+
 export async function compileWasmWithFallback(
   fetchWasm: () => Promise<Response>,
   onProgress?: (progress: StreamProgress) => void,
@@ -527,6 +542,9 @@ export async function compileWasmWithFallback(
   const resp = await fetchWasm();
   if (!resp.ok) {
     throw new Error(`Failed to fetch WASM analyzer (HTTP ${resp.status})`);
+  }
+  if (isHtmlPayloadResponse(resp)) {
+    throw new Error("Received invalid WASM binary payload");
   }
 
   const { totalBytes, isEstimated } = resolveExpectedStreamTotalBytes(
@@ -561,6 +579,9 @@ export async function compileWasmWithFallback(
         throw new Error(
           `Failed to fetch WASM analyzer (HTTP ${fallbackResp.status})`,
         );
+      }
+      if (isHtmlPayloadResponse(fallbackResp)) {
+        throw new Error("Received invalid WASM binary payload");
       }
       const fallbackBytes = await readResponseBytesWithProgress(
         fallbackResp,

@@ -17,7 +17,7 @@ It compiles to **WebAssembly (WASM)** to run as a **zero-cost, static frontend w
 4. **Interactive Mechanic Visualizer**:
    - Extracts semantic action frames (`VisualStep`) from each Cost and Resolution clause to animate card movements (`Hand -> GY`, `Deck -> Hand`, `Field -> Banished`, `Extra Deck -> Monster Zone`) on an interactive 2D SVG duel board.
 5. **Vector SVG Card Renderer with Rate-Limited Remote Art**:
-   - Generates scalable vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) for every card frame type (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap), combining priority-gated cropped artwork fetched from `images.ygoprodeck.com` (rate-limited to 15 cards/s and cached by the Service Worker) with an interactive HTML/CSS `<foreignObject>` lore box.
+   - Generates scalable vector Yu-Gi-Oh! cards (`viewBox="0 0 813 1185"`) for every card frame type (Normal, Effect, Ritual, Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap), combining priority-gated cropped artwork fetched directly from `images.ygoprodeck.com` (rate-limited to 15 cards/s and served by the browser HTTP cache, with placeholder fallback) with an interactive HTML/CSS `<foreignObject>` lore box.
 
 ### Non-Goals
 - Full duel simulation or compiling 13,500 Lua scripts into Rust binaries (avoids the ~12 GB RAM build cost of `ygo-cards`).
@@ -35,22 +35,21 @@ graph TD
         Sync --> Gate
         Gate --> IndexBin["cards-index.bin (~5.4 MB raw; snapshot header v3)"]
         Gate --> PopBin["popularity.bin (~111 KB, YPOP v1 + M2-B)"]
-        Gate --> Manifest["manifest.json (~824 KB build/CI metadata)"]
+        Gate --> Manifest["manifest.json (~824 KB build/CI metadata only)"]
     end
 
     subgraph Pages["GitHub Pages Static Hosting (Fastly CDN, $0 Cost)"]
-        IndexBin --> GH_Index["/data/cards-index.bin + build-time .zst (~765 KB)"]
+        IndexBin --> GH_Index["/data/cards-index.bin (fallback) + build-time .zst (~765 KB)"]
         PopBin --> GH_Pop["/data/popularity.bin"]
-        Manifest --> GH_Manifest["/data/manifest.json (not fetched at runtime)"]
-        Vite["Vite build: inline critical Home CSS, hashed /assets/*"] --> GH_Assets["/index.html, /404.html, /assets/*, /fonts/*, /s10/*, /bootcamp/*, /images/home/*"]
-        WASM_Build["ygo-psct-wasm (wasm-opt -Oz)"] --> GH_WASM["/assets/ygo_psct_wasm_bg-*.wasm (~4.6 MB) + .wasm.zst (~1.3 MB)"]
+        Vite["Vite build: inline critical Home CSS, hashed /assets/*, generated sw.js + release.json"] --> GH_Assets["/index.html, /404.html, /release.json, /sw.js, /assets/*, /fonts/*, /s10/*, /bootcamp/*, /images/home/*"]
+        WASM_Build["ygo-psct-wasm (wasm-opt -Oz)"] --> GH_WASM["/assets/ygo_psct_wasm_bg.wasm-*.zst (~1.3 MB; raw .wasm stripped)"]
     end
 
     subgraph Browser["Browser Client (Dioxus 0.7 + dioxus-web VirtualDOM)"]
         GH_WASM --> Engine["Dioxus Rust WASM App & 3-Pass Compiler"]
-        GH_Index -->|"fetch .zst -> IndexedDB (24h TTL + ETag)"| Engine
-        GH_Pop -->|"fetch -> IndexedDB (24h TTL)"| Engine
-        Art["images.ygoprodeck.com cropped/full artwork"] -->|"15 cards/s rate limit + Service Worker CacheStorage"| ArtLoader["YgoProDeckRateLimiter / artwork loader"]
+        GH_Index -->|"SW Cache Storage (release/revision-aware; legacy IDB fallback)"| Engine
+        GH_Pop -->|"SW Cache Storage (release/revision-aware)"| Engine
+        Art["images.ygoprodeck.com cropped/full artwork"] -->|"15 cards/s rate limit + browser HTTP cache (no SW storage)"| ArtLoader["YgoProDeckRateLimiter / artwork loader"]
         ArtLoader --> SVGRenderer
         Engine --> SVGRenderer["CardSvgView RSX + <foreignObject> PsctBlocksView"]
         Engine --> Inspector["PsctInspectorView RSX (OCG ①②③ & Conjunction Matrix)"]
@@ -100,21 +99,26 @@ YGOCardCompiler/
 │           ├── main.rs        # CLI entry point & parser/manifest verification gate
 │           ├── cdb.rs         # SQLite BabelCDB loader
 │           └── pack.rs        # Incremental release dates, popularity.bin sidecar, content hash diffing, optional legacy art packs
-├── web/                       # Vite static bootstrap, Service Worker & browser storage bridge
+├── web/                       # Vite static bootstrap, generated Service Worker & browser storage bridge
 │   ├── index.html             # HTML-first landing page (inline critical Home CSS) + Dioxus mount
 │   ├── styles.css             # Lazy-loaded workspace styles & @font-face (app route only)
+│   ├── scripts/
+│   │   ├── pwa-build.ts       # Build-time catalog/release model, release.json & sw.js generator plugin
+│   │   └── pwa-dist-check.ts  # CI gate: catalog, precache budget, manifest/icons, 404 parity & payload checks
 │   ├── public/
-│   │   ├── sw.js              # Artwork + /s10/ Cache Storage Service Worker (copied verbatim by Vite)
-│   │   ├── data/              # Generated canonical data (cards-index.bin, popularity.bin, manifest.json; dist adds .zst sidecar)
+│   │   ├── data/              # Generated canonical data (cards-index.bin, popularity.bin, manifest.json build/CI metadata; dist adds .zst sidecars and removes manifest.json)
 │   │   ├── fonts/             # Local WOFF2 font subsets (~504 KB, 22 files)
 │   │   ├── s10/               # Series-10 card frame/orb/star/icon assets (53 files, ~568 KB)
 │   │   ├── bootcamp/          # Bootcamp conceptual SVG diagrams (33 files, ~328 KB)
-│   │   └── images/home/       # 13 Home theme screenshot sets (299 files, ~38 MB)
+│   │   └── images/home/       # 13 Home theme screenshot sets (298 files, ~38 MB)
 │   └── src/
 │       ├── main.ts            # Boot pipeline, staged WASM/index preload, Home theme/loader wiring
-│       ├── art-pointer.ts     # YGOPRODeck URL resolver, rate limiter, priority & CacheStorage cache-hit fast path
-│       ├── sw-client.ts       # Service Worker registration (/sw.js) & telemetry client
-│       ├── index-idb-cache.ts # IndexedDB cards-index.bin / popularity.bin 24h TTL cache layer
+│       ├── pwa-ux.ts          # Topbar Online/Install/Update/data-update/storage-pressure UX controller
+│       ├── boot-error.ts      # Friendly boot error copy/sanitization
+│       ├── art-pointer.ts     # YGOPRODeck URL resolver, 15/s rate limiter, priority tiers, browser-HTTP-cache URL hints
+│       ├── sw-client.ts       # Early SW registration (/sw.js, updateViaCache none), update-state gating, release/telemetry/warm client
+│       ├── sw/                # Shared protocol constants, storage governance, update adoption & service-worker.template.js source
+│       ├── index-idb-cache.ts # SW Cache Storage data client with legacy IndexedDB fallback bridge
 │       ├── streaming-progress.ts # Zstd/gzip streaming decompression & loader progress
 │       ├── storage-cache.ts   # Storage bridge assembler, grid/hover/s10 preload helpers
 │       ├── home-themes.ts     # Home theme selection & responsive <picture> attributes
@@ -254,12 +258,12 @@ When a user clicks or hovers over a clause or effect on the card:
 Instead of shipping static raster scans or imperative `innerHTML` string concatenation, the frontend is implemented as a declarative **Dioxus** (`dioxus` + `dioxus-web`) Rust WebAssembly application mounted on `#app`. `svg_card.rs` computes a strongly-typed `CardSvgLayout` model consumed directly by `CardSvgView` (`viewBox="0 0 813 1185"`):
 
 1. **Reactive Dioxus Signals (`app.rs`)**:
-   - `card_index: Signal<Rc<CardIndex>>`: In-memory card & archetype index upgraded asynchronously from `IndexedDB` (`/data/cards-index.bin` / `.zst` 24h TTL cache).
+   - `card_index: Signal<Rc<CardIndex>>`: In-memory card & archetype index upgraded asynchronously through the generated Service Worker's release-aware Cache Storage (`/data/cards-index.bin.zst`, raw fallback; legacy IndexedDB fallback only when no SW cache is available).
    - `editor_card: Signal<CardData>`: Live-editable card metadata (Name, Frame Type, Attribute, Race, Level/Rank/Link Rating, ATK/DEF, Pendulum Scales, Link Markers, Raw PSCT Textarea) recompiled on every edit.
    - `active_step_idx: Signal<Option<usize>>` & `active_step_range: Signal<(usize, usize)>`: Synchronizes clause highlighting between `CardSvgView`, `PsctInspectorView`, and `DuelBoardView`.
    - `active_conjunction: Signal<Option<ConjunctionKind>>`: Synchronizes PSCT conjunction badges with the Conjunction Ruling Reference matrix.
    - `active_query: Signal<Option<ActiveRequirementQuery>>`: Synchronizes clicked entity spans (`EntitySpan::Card`, `EntitySpan::Archetype`, `EntitySpan::Requirement`) and visual step filters with `RequirementDrawerView`.
-   - `art_urls: Signal<HashMap<u32, String>>`: Resolves remote cropped artwork URLs (`https://images.ygoprodeck.com/images/cards_cropped/{id}.jpg`) via `art-pointer.ts`; requests are priority-gated, rate-limited to 15 cards/s, coalesced in-flight, and cached by the Service Worker in Cache Storage (`ygo-ygoprodeck-artwork-v1`).
+   - `art_urls: Signal<HashMap<u32, String>>`: Resolves remote cropped artwork URLs (`https://images.ygoprodeck.com/images/cards_cropped/{id}.jpg`) via `art-pointer.ts`; requests are priority-gated, rate-limited to 15 cards/s, and coalesced in-flight. Image bytes are loaded directly from `images.ygoprodeck.com` through the browser HTTP cache (never Cache Storage); failed/offline uncached images degrade to the placeholder fallback.
 2. **Dynamic SVG Frame Geometry & Palettes (`CardSvgView`)**:
    - **Normal Monster**: Classic parchment yellow (`#D5B56E`).
    - **Effect Monster**: Effect orange (`#C87543`).
@@ -276,69 +280,91 @@ Instead of shipping static raster scans or imperative `innerHTML` string concate
    - `PsctInspectorView` (Effect Breakdown) is rendered permanently at center stage inside `.hero-card-overview-card`, eliminating redundant plain-text lore boxes while keeping structured OCG `①`/`②`/`③` effects, modal `●` bullets, Condition (`:`), Cost/Target (`;`), Conjunctions, interactive entity chips (`"Dark Magician"`, `"Dark Magician" monster`, Tokens, Counters), and the Timing Words Guide visible across all workspace tabs.
 4. **Segmented Workspace Tabs: Related Cards (`RequirementDrawerView`) & Board Playthrough (`DuelBoardView`)**:
    - The segmented tab bar (`.seg-tabs-group`) orders **Related Cards** (`WorkspaceTab::Matches`, default active tab) first and **Board Playthrough** (`WorkspaceTab::Board`) second (with **Custom Card** `WorkspaceTab::Studio` appearing third when in custom card studio mode).
-   - `RequirementDrawerView` evaluates `CardQuery` directly against `CardIndex` in Rust/WASM, renders the recursive `CardQueryTreeView` AST, explains *The Eye of Timaeus* ruling, and displays matching cards with rate-limited YGOPRODeck artwork thumbnails (Service Worker cached).
+   - `RequirementDrawerView` evaluates `CardQuery` directly against `CardIndex` in Rust/WASM, renders the recursive `CardQueryTreeView` AST, explains *The Eye of Timaeus* ruling, and displays matching cards with rate-limited YGOPRODeck artwork thumbnails (browser HTTP cache with placeholder fallback).
    - `DuelBoardView` renders the 9 duel zones with live reactive card counters, animated quadratic Bezier `<path>` movement arcs (`<animateMotion>`), and step scrubber controls (`◀ Prev`, `▶ Animate Steps / ⏸ Pause`, `Next ▶`, and conjunction-grouped frame pills).
 
 ---
 
-## 8. Zero-Cost GitHub Pages Storage, Client Caching & PWA Status
+## 8. Zero-Cost GitHub Pages Storage, Client Caching & PWA Architecture
 
-### Hosting Constraints
-- GitHub Pages is free, fronted by Fastly CDN, and limits the site to **1 GB total / 100 MB per file**.
-- GitHub Pages does **not** support custom response headers (`Cache-Control`, `_headers`, etc.); default HTTP caching is short-lived, so durable caching policy must live in the Service Worker / Cache Storage / IndexedDB layers.
-- `web/index.html` and `web/dist/404.html` are byte-identical: SPA deep links such as `/card/37818794`, `/studio`, and `/bootcamp` render from `404.html` (HTTP 404 on direct navigation). Offline shell/navigation handling is not yet implemented.
-- Deploys are produced by `.github/workflows/sync-cards.yml` (weekly + on push), which runs `sync-assets`, `bun run build:wasm`, and `bun run build` before uploading `web/dist`.
+### Hosting Constraints & Verified Delivery Headers
+- GitHub Pages is free, fronted by Fastly CDN, and limits the site to **1 GB total / 100 MB per file**. There is no custom-header configuration (`Cache-Control`, `_headers`, etc.).
+- Production header audit (2026-12-19, `https://ygocardcompiler.site`, prior release deployment): HTML, JS, CSS, `/data/*`, `/sw.js`, and `.zst` payloads were served with `Cache-Control: max-age=600`, `Vary: Accept-Encoding`, and transparent `Content-Encoding: gzip` (including gzip wrapping of `.zst` files on the wire); gzip-encoded responses carry weak ETags while WOFF2 fonts and WebP/AVIF images were served uncompressed with strong ETags. `/data/manifest.json` still existed in that older deployment and was served; the current build removes it from `dist` and the dev/preview `/data/*` middleware refuses it.
+- Because the browser HTTP cache is short-lived (`max-age=600`), durable caching policy lives in the generated Service Worker's Cache Storage (plus a legacy IndexedDB fallback bridge). Build-time compressed sidecars ensure binary payloads are compact even on hosts without per-extension server configuration: `/data/cards-index.bin.zst` and hashed `ygo_psct_wasm_bg.wasm-*.zst` are Zstandard payloads (decompressed in-browser via `fzstd` / `DecompressionStream`), while `/data/cards-index.bin` remains the raw fallback and `/data/popularity.bin` is gzip-compressed by GitHub Pages.
+- `web/dist/index.html` and `web/dist/404.html` remain byte-identical SPA shells: once the Service Worker is installed, same-origin navigation requests are answered HTTP 200 from the cached `/index.html` shell (including cold deep links such as `/card/37818794`, `/studio`, `/bootcamp`, and `/bootcamp/{chapter}/{lesson}`).
+- Deploys are produced by `.github/workflows/sync-cards.yml` (weekly + on push), which runs `sync-assets`, `bun run build:wasm`, `bun run build`, and `bun run pwa:check` before uploading `web/dist`. `.github/workflows/ci.yml` runs the same PWA dist validation gate on every push/PR.
 
-### Current File Layout on GitHub Pages (`web/dist`)
+### File Layout on GitHub Pages (`web/dist`)
 ```text
-/index.html + /404.html          # Inline critical Home CSS + Dioxus mount; ~93 KB each
-/site.webmanifest                # PWA manifest (icons: favicon.svg, icon-192.png, icon-512.png)
-/sw.js                           # Copied verbatim from web/public/sw.js
-/assets/index-<hash>.js          # Main bootstrap (~51 KB)
-/assets/storage-cache-<hash>.js  # Lazy workspace bridge (~67 KB)
-/assets/styles-<hash>.css        # Lazy workspace styles + @font-face (~360 KB)
-/assets/ygo_psct_wasm-<hash>.js  # wasm-bindgen glue (~56 KB)
-/assets/ygo_psct_wasm_bg-<hash>.wasm       # ~4.6 MB raw (emitted)
-/assets/ygo_psct_wasm_bg.wasm-<hash>.zst   # ~1.3 MB Zstandard sidecar (fetched at runtime)
-/data/cards-index.bin            # ~5.4 MB raw binary (snapshot header v3; release_date u16)
-/data/cards-index.bin.zst        # ~765 KB Zstandard sidecar generated at build by Vite plugin
-/data/popularity.bin             # ~111 KB YPOP v1 + M2-B sidecar (8 bytes/card)
-/data/manifest.json              # ~824 KB build/CI metadata; not fetched at runtime
+/index.html + /404.html          # Byte-identical SPA shell with release marker + inlined critical Home CSS; ~111 KB each
+/site.webmanifest                # PWA manifest (192/512 any + maskable icons, screenshots, shortcuts)
+/release.json                    # Compact release descriptor: releaseId, schema versions, data revisions, assetCount
+/sw.js                           # Generated at build from web/src/sw/service-worker.template.js + inlined catalog/releaseId
+/assets/index-<hash>.js          # Main bootstrap (~88 KB)
+/assets/storage-cache-<hash>.js  # Lazy workspace bridge (~68 KB)
+/assets/styles-<hash>.css        # Lazy workspace styles + @font-face (~373 KB)
+/assets/ygo_psct_wasm-<hash>.js  # wasm-bindgen glue (~58 KB)
+/assets/ygo_psct_wasm_bg.wasm-<hash>.zst   # ~1.3 MB Zstandard sidecar (fetched at runtime; raw .wasm is stripped)
+/data/cards-index.bin            # ~5.4 MB raw binary fallback (snapshot header v3; gzip-compressed on Pages)
+/data/cards-index.bin.zst        # ~766 KB Zstandard sidecar generated at build by Vite plugin
+/data/popularity.bin             # ~111 KB YPOP v1 + M2-B sidecar (8 bytes/card; gzip-compressed on Pages)
 /fonts/*.woff2                   # 22 subset files (~504 KB), loaded lazily on app route
 /s10/*                           # 53 card frame/orb/star/icon assets (~568 KB)
 /bootcamp/*.svg                  # 33 conceptual diagrams (~328 KB), loaded per lesson
-/images/home/*                   # 299 AVIF/WebP screenshots across 13 themes (~38 MB)
+/images/home/*                   # 298 AVIF/WebP screenshots across 13 themes (~38 MB)
 ```
+`web/public/data/manifest.json` (~824 KB) remains build/CI metadata in `web/public/data/` (used by `sync-assets` diffs, weekly artifacts, and CI) but is **never emitted to `dist`**: the PWA build plugin deletes `dist/data/manifest.json` and `pwa-build`/middleware reject it from the runtime path. The Vite build strips the dead raw `.wasm` emission from the wasm-bindgen glue (runtime always initializes from the hashed `.zst` sidecar), removes host junk files (`.DS_Store`, `Thumbs.db`), and keeps the raw `cards-index.bin` fallback for environments where `.zst` decoding or fetch fails.
 
-### Current Client Caching & Storage Layers
+### Build-Time Asset Catalog & Release Model (`web/scripts/pwa-build.ts`)
+- Vite's post-build PWA plugin walks `dist/` in sorted order, normalizes root-relative URLs, classifies every asset (`shell`, `shell-asset`, `js`, `css`, `wasm`, `font`, `s10`, `bootcamp`, `home-image`, `data`), and records each file's SHA-256 content hash truncated to a 16-hex revision plus exact byte size.
+- The deterministic `releaseId` is derived from sorted `(url, hash)` pairs seeded with the rendered Service Worker template and the SW protocol / release schema / data schema / index snapshot versions, so any content, template, or schema change invalidates the release automatically.
+- The plugin injects `<meta name="ygo-pwa-release" content="<releaseId>">` into `/index.html` and `/404.html` (post-hoc hashes/revisions are recomputed after injection), writes compact `dist/release.json`, and renders `dist/sw.js` with inlined `RELEASE_ID` and `ASSET_CATALOG`.
+- Default precache is strictly limited to the shell (`/index.html`) plus root shell assets (manifest/icons/logos) and hashed `/assets/*.js`/`.css`; a 1,500,000-byte budget is enforced. Forbidden precache classes/prefixes (`home-image`, `wasm`, `data`, `font`, `s10`, `bootcamp`, `/images/home/*`, `/data/*`, `/fonts/*`, `/s10/*`, `/bootcamp/*`, raw/compressed WASM) fail the build.
+- `web/scripts/pwa-dist-check.ts` (`bun run pwa:check`) re-parses the generated `dist/sw.js` and asserts: no unresolved template placeholders; valid catalog schema/unique entries/revisions/precache flags; every catalog entry exists with exact byte size **and a SHA-256 content revision matching the actual dist file bytes (16-hex prefix, including marker-injected shell HTML, hashed assets, data, fonts, Bootcamp, `/s10/`, Home images, and the `.wasm.zst` sidecar)**; the `releaseId` recomputed from those actual file hashes plus the rendered SW template/schema/snapshot seed matches `sw.js` and `release.json`; excluded runtime/build URLs (`/sw.js`, `/release.json`, `/data/manifest.json`) are absent; expected shell assets and hashed JS/CSS are precached; no forbidden precache class or budget overrun; `release.json` identity/schema/count/data revisions match `sw.js`; `index.html` and `404.html` are byte-identical, carry the current release marker, and link `/site.webmanifest`; `data/manifest.json`, raw `.wasm`, and host junk are absent; the web manifest id/start/scope/display/icons/screenshots/shortcuts resolve to real assets with matching PNG dimensions and catalog entries; runtime data files exist with valid headers (`cards-index.bin` snapshot v3, Zstandard magic, `YPOP` magic); and the hashed WASM `.zst` sidecar exists with Zstandard magic. Both CI workflows run this gate.
 
-| Layer | Key / Name | Contents & Policy |
+### Cache Taxonomy & Retention Policy
+
+| Layer | Cache / Key | Contents & Policy |
 |---|---|---|
-| Browser HTTP cache | URLs | Short-lived GitHub Pages default caching for HTML, hashed assets, public files |
-| IndexedDB (`ygo-psct-index-db`, store `index-blobs`) | `cards-index-r13-v3` | Decompressed `ArrayBuffer` of `cards-index.bin`; 24h TTL; after expiry revalidates with `If-None-Match` / `If-Modified-Since`; stale fallback on error; validates snapshot header v3 |
-| IndexedDB | `popularity-sidecar-v3` | Raw `popularity.bin` buffer; 24h TTL; unconditional full refetch after expiry; stale fallback on error |
-| Cache Storage (`ygo-ygoprodeck-artwork-v1`) | Remote artwork URLs | Service Worker cache-first for `images.ygoprodeck.com`; in-flight coalescing; validates `image/*` content-type (opaque responses accepted); no expiry/LRU cap |
-| Cache Storage (`ygo-s10-assets-v1`) | `/s10/*` requests | Service Worker cache-first for Series-10 card sprites |
-| `localStorage` | `ygo-ygoprodeck-cached-urls-v1` | Cached artwork URL index reconciled with Cache Storage by `YgoProDeckRateLimiter` |
-| `localStorage` | `ygo:home-theme`, browse session, `ygo_bootcamp_progress_v1` | Home theme session selection, explorer browse state, Bootcamp progress |
-| In-memory | Promises/signals | Compiled WASM module, decoded card index, popularity buffer, rate-limiter queues |
+| Cache Storage | `ygo-shell-v1-<releaseId>` | Precache of `/index.html` and hashed `/assets/*.js`/`.css` for the current release (plus background-revalidated shell HTML matching the release marker). Navigation serves the cached shell HTTP 200; hashed `/assets/*` is cache-first with MIME/HTML-poison validation and may promote retained chunks from the previous release shell cache. Root shell-asset entries (manifest, icons, logo, favicons) are precached into `ygo-static-assets-v1`, not this cache. Current release plus one previous release shell cache are retained; older superseded `ygo-shell-v1-*` caches are deleted on activate. |
+| Cache Storage | `ygo-data-v1` | `/data/cards-index.bin`, `/data/cards-index.bin.zst`, `/data/popularity.bin` keyed by catalog revision + data schema (`?__ygo_data_rev=...&__ygo_data_schema=...`). `/release.json` is checked online at most once every 5 minutes to detect new data revisions (freshness metadata, not eviction TTL); validated new revisions replace old entries, while stale retained bytes stay servable offline between releases. |
+| Cache Storage | `ygo-static-assets-v1` | Catalogued `font`, `s10`, `bootcamp`, `home-image`, and root `shell-asset` entries (`/site.webmanifest`, icons, logo, favicons) keyed by revision + release schema (`?__ygo_static_rev=...&__ygo_static_schema=...`). Root `shell-asset` entries are precached during installation; the remaining entries are fetched lazily or warmed by `/s10/` preload, selected Home theme variants, and Bootcamp warmup. Responses are revision-hash/MIME validated; stale-revision/schema bytes are retained offline until a validated replacement is stored, and only definitively invalid entries are pruned. |
+| Cache Storage | `ygo-wasm-assets-v1` | Hashed `ygo_psct_wasm_bg.wasm-*.zst` sidecar warmed client/SW side; MIME + Zstandard/WASM magic validated; retained across sessions. |
+| Cache Storage | `ygo-pwa-meta-v1` | `__ygo_pwa_release_meta__` (active/previous release identity), `__ygo_pwa_sw_protocol__` (protocol marker for legacy takeover/update coordination), and one-time migration markers. |
+| Legacy Cache Storage migrations | `ygo-s10-assets-v1`, `ygo-frames-*`, `ygo-ygoprodeck-artwork-v1`, `ygo-art-*` | Verified legacy `/s10/` and frame caches are migrated into `ygo-static-assets-v1` then deleted; obsolete opaque YGOPro artwork caches (`ygo-ygoprodeck-artwork-v1`, `ygo-art-*`) and the legacy artwork telemetry index are deleted once on activation while valid same-origin caches are preserved untouched. |
+| IndexedDB (`ygo-psct-index-db`, store `index-blobs`) | `cards-index-r13-v3`, `popularity-sidecar-v3` | Legacy non-SW fallback bridge only; validated snapshot/header data is used when Cache Storage is unavailable and pruned once the SW cache proves ownership. There is no app-managed TTL expiry for these entries. |
+| Browser HTTP cache | `images.ygoprodeck.com` URLs + ordinary page/asset requests | YGOPro artwork is cached here (YGOPro supplies `cache-control: public, max-age=2678400, must-revalidate`); same-origin responses default to GitHub Pages' short-lived HTTP caching and are replaced durably by SW Cache Storage. |
+| `localStorage` / `sessionStorage` | `ygo-ygoprodeck-cached-urls-v1`, `ygo:home-theme`, browse session, `ygo_bootcamp_progress_v1`, `ygo:pwa-update-adopted` (sessionStorage) | URL-only hints for previously loaded artwork (never image bytes), Home theme selection, explorer state, Bootcamp progress, and the update-adoption reload-loop guard. |
+| In-memory | Promises/signals | Compiled WASM module, decoded card index, popularity buffer, rate-limiter queues, SW telemetry counters. |
 
-`web/src/index-idb-cache.ts` is the sole IndexedDB data cache today. `web/src/streaming-progress.ts` streams Zstandard (`fzstd`) or gzip (`DecompressionStream`) responses, prefers `/data/cards-index.bin.zst` with 404 fallback to `/data/cards-index.bin`, and reports `X-Raw-Content-Length`-based progress. `manifest.json` is generated for build/CI metadata (version, card count, archetype count, `content_hashes`, `release_dates`, chunk count) and is **not fetched by the client at runtime**.
+**No TTL/LRU/eviction for valid same-origin applications bytes**: valid shell, data, static, WASM, font, `/s10/`, Home, and Bootcamp Cache Storage entries are retained until release/revision/schema supersession replaces them with validated bytes, or a cached entry is definitively corrupt/poisoned. There is no age-based TTL, idle expiry, LRU, entry-count cap, or size-budget eviction; storage pressure gates *new speculative warming* only and never deletes existing valid entries. `DATA_REVALIDATION_INTERVAL_MS = 5 minutes` bounds network descriptor checks, not cache lifetime.
 
-### Artwork Loading & Rate Limiting (`web/src/art-pointer.ts`, `web/public/sw.js`)
-- Card artwork is fetched from `images.ygoprodeck.com` (`/images/cards_cropped/{id}.jpg` preferred, `/images/cards/{id}.jpg` fallback) using the card ID; the local `art-{n}.pack` + HTTP `206 Range` path is **not used by the current pipeline** (see §9).
-- `YgoProDeckRateLimiter` enforces **15 cards/second** (`67 ms` minimum spacing), URL deduplication, in-flight coalescing, and a 256-request page budget. Elements are scheduled by visibility-gated priority tiers (`Hero` > `Hover` > `Browse` > `TileVisible` > `TileDeferred`); off-screen deferred tiles make zero network dispatches. Cache Storage hits bypass the rate limiter entirely.
-- `web/public/sw.js` intercepts `images.ygoprodeck.com` (no-cors opaque fetch, cache-first, in-flight map) and own-origin `/s10/*` (cache-first), exposes telemetry via `GET_SW_TELEMETRY`, calls `skipWaiting()` on install and `clients.claim()` on activate, and deletes legacy `ygo-art-*`, `ygo-frames-*`, and older `ygo-s10-assets-*` caches.
-- Registration happens in `web/src/sw-client.ts` (`ensureArtServiceWorkerReady()`), scheduled from `storage-cache.ts` only after the app mounts (`scheduleArtServiceWorkerOnce()` in `main.ts`) or during Tier-4 `/s10/` warming; Home-only visits do not currently register the Service Worker.
+### Update Protocol & Client UX (`web/src/main.ts`, `web/src/sw-client.ts`, `web/src/pwa-ux.ts`)
+- `bootstrapApp()` registers `/sw.js` early at scope `/` with `updateViaCache: "none"` for both Home and app routes. Registration is skipped in Vite dev mode, where `/sw.js` serves a self-unregistering stub; `/sw.js` is served `no-store` by both dev/preview middleware.
+- New workers precache the shell, then wait: install never calls `skipWaiting()` in normal upgrades. Waiting-worker adoption is event-driven on the same page session: `installWaitingServiceWorkerAdoptionListeners()` subscribes to SW update state, and when a waiting worker appears `scheduleWaitingServiceWorkerAdoption()` immediately runs `adoptWaitingServiceWorkerOnBoot()` (the same check also runs after early registration resolves). Adoption is skipped when offline, when the page release marker already equals `waitingReleaseId`, or when sessionStorage guard `ygo:pwa-update-adopted` already records an attempted activation for that release; otherwise the guard is set, `activateWaitingServiceWorker()` sends `SKIP_WAITING`, and the resulting `controllerchange` reload moves the tab onto the new release shell. Failed activation clears the guard. The `controllerchange` reload ensures a window never continues mixing chunks/data from two releases mid-session.
+- The topbar Update control remains available as an explicit user-facing fallback whenever a waiting release is present: clicking it runs the same documented activation path (`SKIP_WAITING` followed by `controllerchange` reload). The one automatic takeover exception is legacy compatibility: if the active worker predates the current SW protocol marker it cannot coordinate an update, so the fully precached new worker takes over once, reloads controlled windows, and deletes obsolete caches. Modern workers coordinate via the persisted protocol marker and `GET_RELEASE_INFO` / telemetry messages without transferring ports to legacy workers.
+- Client UI (`pwa-ux.ts`) renders Online/Offline status, deferred `beforeinstallprompt` Install control (capturing the event without calling `preventDefault()`, avoiding Chromium's beforeinstallprompt warning), Update button, data-update notice, and storage-pressure notice inside the topbar slot; status reconciles stale SW offline reports against live `navigator.onLine` and clears false storage-pressure notices by re-checking the live browser estimate.
 
-### Tiered Loading & Home Behavior
-- **Home**: HTML-first with inline critical CSS and system/UI fonts; one of 13 themes is selected per session (sessionStorage), hero AVIF is preloaded, and chapter screenshots use deferred `<picture>` elements with a 2-deep priority pipeline and fallbacks. After `window.load` + paint + Home images settle, a staged low-priority background preload fetches WASM, then `cards-index.bin.zst`, then `popularity.bin` unless `Save-Data`/2G is detected; interacting with an app launcher promotes the preload to `high` priority.
-- **App**: `main.ts` dynamically imports `styles.css` and `storage-cache.ts`, awaits WASM + card index behind `#app-loader`, then triggers a Tier-4 idle `/s10/` warmup (33 assets, 3 per idle slice) gated on fonts, hero idleness, visible tiles, Service Worker readiness, and `Save-Data`/2G.
+### Quota-Aware Speculation & Telemetry
+- Speculative warming (Bootcamp dependency warmup, selected Home theme responsive variants, runtime data warm, `/s10/` idle preload, hashed WASM warm) is gated by online state, `Save-Data`, `2g`/`slow-2g`, and available storage headroom derived strictly from `navigator.storage.estimate()` (default 2 MB headroom). Quota gates only pause new warming; they never evict valid cached bytes.
+- `QuotaExceededError` stops a warm loop and broadcasts `SW_STORAGE_PRESSURE`; pressure is reconciled against the live estimate so healthy storage never shows a false storage-full notice and recovery clears it. `computeQuotaSnapshot` uses raw `usage`/`quota` only — no opaque-response padding heuristics. SW telemetry reports shell/assets/static/s10/bootcamp/homeAssets/data class hits, network counts/bytes, revalidations, stale fallbacks, bypass requests, revision swaps, and quota fields with legacy opaque artwork counters fixed at `0`.
 
-### Current PWA Status & Known Gaps
-- `site.webmanifest` exists (`display: standalone`, icons, theme colors), but the app is **not offline-viable today**: the Service Worker does not cache the shell, hashed JS/CSS/WASM, `/data/*`, fonts, bootcamp SVGs, or Home theme images, and does not intercept navigations; Home visits never register it.
-- Caching is fragmented across IndexedDB, Cache Storage, `localStorage`, and HTTP cache; data freshness relies on 24h TTL polling (unconditional for `popularity.bin`); the artwork cache has no eviction/size cap; `skipWaiting()` + `clients.claim()` can mix releases; and SW telemetry still contains obsolete range-era fields.
-- Planned remediation is tracked in Beads epic `YGOCardCompiler-5oj` (generated Service Worker + asset catalog/release IDs, shell precache and offline navigation, unified Cache Storage with release-aware change detection, offline UX/storage governance, and validation gates).
+### YGOPro Artwork: Browser HTTP Cache Architecture (`web/src/art-pointer.ts`)
+- Card artwork is resolved from card IDs to `https://images.ygoprodeck.com/images/cards_cropped/{id}.jpg` (full image fallback), rate-limited to **15 cards/second** (`67 ms` minimum spacing), deduplicated/coalesced in-flight, and scheduled by visibility priority tiers (`Hero` > `Hover` > `BrowseVisible` > `TileVisible` > `TileDeferred`) with a 256-request page budget.
+- YGOPro sends no `Access-Control-Allow-Origin`, so cross-origin `no-cors` responses are opaque. Chromium pads each opaque Cache Storage response to roughly ~7 MB for quota accounting; storing card artwork in Cache Storage would consume hundreds of MB for a small card set. Therefore the Service Worker **does not intercept** `images.ygoprodeck.com`: image bytes are loaded directly and cached by the browser HTTP cache (YGOPro advertises `cache-control: public, max-age=2678400, must-revalidate`, ~31 days).
+- Offline behavior is best-effort: images previously held in the browser HTTP cache render normally offline; uncached or failed artwork falls back to the CSS/inline placeholder with no unhandled errors, and `localStorage` holds only URL hints (never bytes). `WARM_ARTWORK` remains a protocol-compatible no-op that performs zero Cache Storage / network IO and reports `skipped`. Zero opaque YGOPro entries are written to Cache Storage.
+- One-time policy migration deletes obsolete `ygo-ygoprodeck-artwork-v1` / `ygo-art-*` caches and the legacy artwork telemetry index while preserving valid same-origin shell, data, static, WASM, Bootcamp, and Home caches.
+- Tooling decisions intentionally exclude re-hosting, static-packing, proxying, adding a server, transcoding, or third-party optimization for artwork.
+
+### Tiered Loading & Offline Behavior
+- **Home**: HTML-first with inline critical CSS and system/UI fonts; one of 13 themes is selected per session (sessionStorage), hero AVIF is preloaded, and chapter screenshots use deferred `<picture>` elements with a 2-deep priority pipeline and fallbacks. After `window.load` + paint + Home images settle, a staged low-priority background preload fetches WASM, then `cards-index.bin.zst`, then `popularity.bin` unless `Save-Data`/2G is detected; interacting with an app launcher promotes the preload to `high` priority. The selected theme's full responsive variant set is warmed into `ygo-static-assets-v1` so a first online Home visit renders offline at any viewport/DPR.
+- **App**: `main.ts` dynamically imports `styles.css` and `storage-cache.ts`, awaits WASM + card index behind `#app-loader`, then triggers a Tier-4 idle `/s10/` warmup (33 assets, 3 per idle slice) gated on fonts, hero idleness, visible tiles, Service Worker readiness, `Save-Data`/2G, and quota.
+- **Offline Bootcamp**: after one online visit to `/bootcamp`, the client requests `WARM_BOOTCAMP`; the SW verifies online/Save-Data/2G/quota headroom and warms all catalogued `bootcamp`, `s10`, and `font` entries into `ygo-static-assets-v1` (all 33 Bootcamp SVGs plus Series-10 and font dependencies), idempotently. Offline, all 6 module hub routes and all 38 lesson deep links load the cached app shell with HTTP 200 and render with zero network requests; any missing/uncached lesson asset degrades gracefully without blocking layout. Cold offline deep links to `/bootcamp` and `/bootcamp/{chapter}/{lesson}` are served from the cached shell.
+- **Offline app routes**: a cold offline navigation to any SPA route is served the cached `/index.html` shell; the app boots from the cached WASM `.zst` sidecar and cached release data (`cards-index.bin.zst`, `popularity.bin`) when those were warmed/fetched on an online visit. Missing runtime bytes show the friendly boot-error UI and preserve valid caches (non-destructive recovery reloads with a cache-busting query param without deleting caches or unregistering the SW).
+
+### Home Media Payload Assessment
+- `web/public/images/home` contains 13 themes × 22 files (5 stems at 800w/1600w AVIF+WebP plus hero `effect-breakdown` 3200w AVIF+WebP) plus 12 shared root files: **298 files, ~38 MB**. Only the selected theme's responsive variants plus shared images are warmed into Cache Storage on a Home visit; other themes stay network-only until selected, and home images are never precached at SW install.
+- Low-risk cleanup in this ticket removed stray macOS `.DS_Store` metadata files (299 → 298 files) and the build now strips host junk recursively. Recommendation for future payload growth: keep lazy per-theme caching, consider dropping the least-used themes or generating a per-theme manifest/variant subset at build time, and evaluate whether 3200w hero variants are retained only for high-DPI desktop; no large theme deletion was performed here to avoid scope/design regressions.
 
 ### Multi-Mode Card Sorting & Unified Popularity Architecture
 `CardIndex` and `RequirementDrawerView` support 8 sort fields (`Popularity`, `ReleaseDate`, `Name`, `Atk`, `Def`, `LevelRankLink`, `Scale`, `Centrality`) in both ascending and descending directions:
@@ -348,21 +374,12 @@ Instead of shipping static raster scans or imperative `innerHTML` string concate
    - Computed during the weekly `sync-assets` run from four 24h-TTL cached upstream feeds: YuGiOhMeta TCG/OCG tournament popularity (`data/ym-pop-cache.json`), Master Duel Meta `popRank` (`data/mdm-pop-cache.json`), Master Duel Meta card availability/banlist/rarity (`data/mdm-meta-cache.json`), and full-corpus YGOPRODeck `misc=yes` metadata (`data/ygo-misc-cache.json`, including `viewsweek`, `views`, `upvotes`, `staple`, `banlist_info`, `formats`, `md_rarity`, and deterministic recency/activity-gated `card_prices`).
    - Combines TCG, Master Duel, and OCG tournament curves using a **Format Dominance Blend** (`0.65 * max(tcg, mdm) + 0.35 * mean(tcg, mdm) + 0.10 * ocg`) plus TCG deck-diversity, Genesys points, TCG Limited/Semi-Limited banlist bonuses, and YGOPRODeck activity/market signals so TCG-only releases, MD-banned staples, and leading-indicator OCG cards are ranked accurately alongside dual-format staples across 100% of the corpus.
    - Stored separately from `cards-index.bin` in the `YPOP` v1 + `M2-B` binary format (**~111 KB**, 8 bytes/card: 6-byte `(card_id: u32, pop_rank: u16)` entry + 2-byte little-endian `u16` `CardMetaFlags` trailer carrying `tcg_ban`, `ocg_ban`, `is_staple`, `psct_cohort`, `md_available`, `md_ban`, and `md_rarity`) so weekly popularity and Master Duel banlist/rarity refreshes never invalidate the card index.
-3. **24h Client IndexedDB Caching (`web/src/index-idb-cache.ts`)**:
-   - Fetches `/data/cards-index.bin.zst` (404 fallback `/data/cards-index.bin`) into IndexedDB key `cards-index-r13-v3` (decompressed `ArrayBuffer`, 24h TTL, `If-None-Match` / `If-Modified-Since` revalidation, stale-on-error fallback, snapshot header v3 validation).
-   - Fetches `/data/popularity.bin` and caches the raw sidecar buffer under `popularity-sidecar-v3` with a 24h (`86,400,000` ms) TTL and stale-on-error offline fallback (no conditional headers; full refetch after TTL), with **no live client-side YGOPRODeck overlay fetches**.
+3. **Release-Aware Client Data Caching (`web/src/index-idb-cache.ts`)**:
+   - Fetches `/data/cards-index.bin.zst` (404/network-error fallback `/data/cards-index.bin`) through the Service Worker's `ygo-data-v1` Cache Storage with release/revision/schema awareness; the SW is the canonical byte cache and revalidates `/release.json` metadata online at most every 5 minutes. The client validates the decoded snapshot header v3; a legacy IndexedDB fallback (`cards-index-r13-v3`) is used only when Cache Storage/SW is unavailable and is pruned once SW-managed bytes are observed. No app TTL expiry is applied.
+   - Fetches `/data/popularity.bin` through the same release-aware data cache, validating the `YPOP` header. Legacy IndexedDB `popularity-sidecar-v3` is retained only as a non-SW fallback and pruned when SW cache owns the bytes, with **no live client-side YGOPRODeck overlay fetches**.
 
 ### `cards-index.bin` Schema
-`cards-index.bin` is a little-endian binary snapshot whose first `u32` is the schema version (`EXPECTED_INDEX_SNAPSHOT_VERSION = 3` in `web/src/index-idb-cache.ts`; `main.ts` cross-checks the WASM's expected snapshot version). Entries include card metadata, PSCT text, release dates (`u16` days since 1999-01-01), and an optional legacy artwork pointer:
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArtPointer {
-    pub chunk_id: u8,   // legacy: /data/art-{chunk_id}.pack
-    pub offset: u32,    // legacy: byte offset inside art-{chunk_id}.pack
-    pub length: u32,    // legacy: byte length of the WebP image
-}
-```
-The current CI workflow does **not** pass `--art-dir`, so `sync-assets` clears artwork pointers and writes `manifest.chunk_count = 0`; no `art-*.pack` files are produced, and the client resolves remote `images.ygoprodeck.com` URLs from card IDs. The legacy art-pack/Range path remains in `sync-assets` only for explicit `--art-dir` runs.
+`cards-index.bin` is a little-endian binary snapshot whose first `u32` is the schema version (`EXPECTED_INDEX_SNAPSHOT_VERSION = 3` in `web/src/index-idb-cache.ts`; `main.ts` cross-checks the WASM's expected snapshot version). Entries include card metadata, PSCT text, release dates (`u16` days since 1999-01-01), and legacy artwork-pointer fields that CI clears (`chunk_count = 0`); card artwork is resolved at runtime from `images.ygoprodeck.com` URLs using card IDs.
 
 At runtime the WASM engine loads the decoded index into RAM, so card lookups are local and require zero index round-trips.
 
@@ -378,17 +395,17 @@ A weekly GitHub Action (`.github/workflows/sync-cards.yml`) runs `cargo run --re
 2. **Content-Hash Diffing & Pre-Release ID Migration**:
    - Computes a per-card content hash (`name + type + atk + def + level + race + attribute + setcode + desc`) stored in `manifest.json` (`content_hashes`, version 7).
    - Detects `added_ids` (new cards) and `updated_ids` (PSCT errata/reprints).
-   - **Pre-Release Migration**: When a 9-digit pre-release ID (`> 100_000_000`) is replaced by an official 8-digit Passcode with the exact same card name, migrates any legacy artwork pointer/metadata to the new Passcode.
+   - **Pre-Release Migration**: When a 9-digit pre-release ID (`> 100_000_000`) is replaced by an official 8-digit Passcode with the exact same card name, migrates any legacy artwork metadata to the new Passcode.
 3. **Data Outputs**:
-   - Writes `web/public/data/cards-index.bin` (snapshot header v3), `web/public/data/popularity.bin` (`YPOP` v1 + `M2-B` sidecar computed from cached upstream feeds), and `web/public/data/manifest.json` (version 7, card/archetype counts, `content_hashes`, `release_dates`, optional `art_pointers`, `chunk_count`).
-   - The workflow does **not** pass `--art-dir`, so no `art-{n}.pack` files are emitted and `chunk_count = 0`; artwork is fetched from `images.ygoprodeck.com` at runtime. The `pack_missing_artworks` / `art-*.pack` code path in `crates/sync-assets/src/pack.rs` is legacy and only runs when `--art-dir` is explicitly supplied.
+   - Writes `web/public/data/cards-index.bin` (snapshot header v3), `web/public/data/popularity.bin` (`YPOP` v1 + `M2-B` sidecar computed from cached upstream feeds), and `web/public/data/manifest.json` (build/CI metadata: version 7, card/archetype counts, `content_hashes`, `release_dates`, optional art pointers cleared by default, `chunk_count = 0`).
+   - `manifest.json` is consumed by build/CI diffing and the weekly artifact but is removed from `dist` and blocked at runtime; artwork is fetched from `images.ygoprodeck.com` at runtime. The workflow does not supply optional artwork input, so `chunk_count = 0`; any legacy packing code in `crates/sync-assets/src/pack.rs` is not part of the runtime deployment.
 4. **Build-Time Sidecars & Asset Emission**:
-   - After `sync-assets`, the workflow builds the WASM module (`wasm-opt -Oz`, Zstandard sidecar via `bun run build:wasm`) and runs Vite (`bun run build`). The Vite `ygoStaticDataPlugin` generates `dist/data/cards-index.bin.zst` and the hashed `.wasm.zst` sidecar, inlines critical Home CSS, and copies `web/public` assets (`fonts`, `s10`, `bootcamp`, `images/home`, `sw.js`, `data`).
+   - After `sync-assets`, the workflow builds the WASM module (`wasm-opt -Oz`, Zstandard sidecar via `bun run build:wasm`) and runs Vite (`bun run build`). The Vite `ygoStaticDataPlugin` generates `dist/data/cards-index.bin.zst` and the hashed `.wasm.zst` sidecar, inlines critical Home CSS, strips the dead raw `.wasm` bundle asset and host junk files, and copies `web/public` assets (`fonts`, `s10`, `bootcamp`, `images/home`, `data`). The PWA plugin walks `dist/`, builds the deterministic release/asset catalog and `release.json`, injects the release marker into shell HTML, removes `dist/data/manifest.json`, and generates `dist/sw.js`. `bun run pwa:check` then validates the generated catalog, precache budget/classes, manifest/icons, 404 parity, and payloads.
 5. **Automated Parser & Ruling Gate**:
-   - Runs the workspace and frontend test gates before publishing.
+   - Runs the workspace and frontend test gates (including `web/tests/pwa-dist-check.test.ts` and Service Worker/cache tests) plus the PWA dist gate before publishing.
    - If a new card introduces an unrecognized PSCT phrase, the parser gracefully falls back to `Clause::Unclassified` (so the card still renders cleanly) and reports it through the sync summary/oracle workflow.
 6. **Deployment**:
-   - Uploads `web/dist` to GitHub Pages. `web/public/sw.js` is copied verbatim today; the planned generated Service Worker and asset catalog are tracked in epic `YGOCardCompiler-5oj`.
+   - Uploads `web/dist` to GitHub Pages, including the build-generated `dist/sw.js` with its releaseId and asset catalog plus `release.json`, but without `data/manifest.json` or raw `.wasm` binaries.
 
 ---
 

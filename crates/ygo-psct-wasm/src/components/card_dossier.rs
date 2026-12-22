@@ -1,6 +1,6 @@
 use crate::app::{Route, WorkspaceTab};
 use crate::components::duel_board::{
-    apply_effect_entry_stop_to_signals, format_visible_step_count_pill,
+    apply_effect_entry_stop_to_signals, bump_selection_version, format_visible_step_count_pill,
     resolve_effect_entry_selection, resolve_or_compute_board_meta_cached,
     visible_step_count_in_range, BoardMetaCacheEntry, CachedBoardMeta, PassiveBulletSelection,
 };
@@ -71,14 +71,20 @@ pub(crate) fn apply_recipe_row_selection(
     r_span: Span,
     r_start: usize,
     r_count: usize,
-    mut is_playing: Signal<bool>,
     mut active_effect_span: Signal<Option<Span>>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
     active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
+    selection_version: Option<Signal<u32>>,
 ) {
-    is_playing.set(false);
+    let before = (
+        *active_effect_span.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
     active_effect_span.set(Some(r_span));
     let entry = resolve_effect_entry_selection(
         visual_steps,
@@ -96,6 +102,16 @@ pub(crate) fn apply_recipe_row_selection(
         active_step_idx,
         active_step_range,
     );
+    let after = (
+        *active_effect_span.peek(),
+        *active_step_idx.peek(),
+        *active_step_range.peek(),
+        branch_step_filter.as_ref().and_then(|s| s.peek().clone()),
+        active_passive_bullet.as_ref().and_then(|s| *s.peek()),
+    );
+    if after != before {
+        bump_selection_version(selection_version);
+    }
 }
 
 /// Left-column Card Dossier & Tactical Gist Summary Board rendered directly beneath `CardSvgView`.
@@ -143,7 +159,7 @@ pub fn CardDossierView(
     active_step_range: Signal<(usize, usize)>,
     active_effect_span: Signal<Option<Span>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
-    is_playing: Signal<bool>,
+    #[props(default)] selection_version: Option<Signal<u32>>,
     search_query: String,
     #[props(default)] document: Option<Rc<CardDocument>>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
@@ -644,12 +660,12 @@ pub fn CardDossierView(
                                             r_span,
                                             r_start,
                                             r_count,
-                                            is_playing,
                                             active_effect_span,
                                             active_step_idx,
                                             active_step_range,
                                             filter_sig,
                                             active_passive_bullet,
+                                            selection_version,
                                         );
                                     },
                                     div {
@@ -809,6 +825,7 @@ mod tests {
             active_step_range: (usize, usize),
             active_effect_span: Option<Span>,
             is_playing: bool,
+            selection_version: u32,
             branch_step_filter: Option<Vec<usize>>,
             active_passive_bullet: Option<PassiveBulletSelection>,
         }
@@ -842,6 +859,7 @@ mod tests {
             let active_effect_span = use_signal(|| None::<Span>);
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
             let is_playing = use_signal(|| true);
+            let selection_version = use_signal(|| 0u32);
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
             let active_passive_bullet = use_signal(|| props.initial_passive_bullet);
 
@@ -850,6 +868,7 @@ mod tests {
                 active_step_range: active_step_range(),
                 active_effect_span: active_effect_span(),
                 is_playing: is_playing(),
+                selection_version: selection_version(),
                 branch_step_filter: branch_step_filter().map(|f| f.to_vec()),
                 active_passive_bullet: active_passive_bullet(),
             };
@@ -867,12 +886,12 @@ mod tests {
                     recipe.block_span,
                     recipe.step_start,
                     recipe.step_count,
-                    is_playing,
                     active_effect_span,
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
                     Some(active_passive_bullet),
+                    Some(selection_version),
                 );
             }));
 
@@ -887,7 +906,7 @@ mod tests {
                     active_step_range,
                     active_effect_span,
                     active_query,
-                    is_playing,
+                    selection_version: Some(selection_version),
                     search_query: String::new(),
                     document: Some(props.document),
                     board_meta: Some(props.board_meta),
@@ -1012,8 +1031,12 @@ mod tests {
         {
             let st = snap.borrow();
             assert!(
-                !st.is_playing,
-                "Clicking recipe row must stop auto-playback"
+                st.is_playing,
+                "Clicking a recipe row while playing must keep autoplay running (only Play/Pause toggles)"
+            );
+            assert!(
+                st.selection_version >= 1,
+                "Clicking a recipe row must bump selection_version so playback re-resolves stops"
             );
             assert_eq!(
                 st.active_effect_span,

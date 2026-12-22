@@ -1124,40 +1124,235 @@ pub mod db_tests {
         assert!(CardIndex::from_bincode_bytes(&[3, 0]).is_err());
     }
 
+    /// Removes `//` line comments and `/* ... */` block comments from TypeScript source while
+    /// preserving line structure and string/template literal contents.
+    fn strip_ts_comments(src: &str) -> String {
+        #[derive(Clone, Copy, PartialEq)]
+        enum State {
+            Code,
+            Single,
+            Double,
+            Template,
+            LineComment,
+            BlockComment,
+        }
+        let chars: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut state = State::Code;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match state {
+                State::Code => {
+                    if c == '/' && next == Some('/') {
+                        state = State::LineComment;
+                        out.push_str("  ");
+                        i += 2;
+                        continue;
+                    }
+                    if c == '/' && next == Some('*') {
+                        state = State::BlockComment;
+                        out.push_str("  ");
+                        i += 2;
+                        continue;
+                    }
+                    match c {
+                        '\'' => state = State::Single,
+                        '"' => state = State::Double,
+                        '`' => state = State::Template,
+                        _ => {}
+                    }
+                    out.push(c);
+                }
+                State::Single | State::Double | State::Template => {
+                    let quote = match state {
+                        State::Single => '\'',
+                        State::Double => '"',
+                        _ => '`',
+                    };
+                    if c == '\\' {
+                        out.push(c);
+                        if let Some(&escaped) = chars.get(i + 1) {
+                            out.push(escaped);
+                            i += 2;
+                            continue;
+                        }
+                    } else if c == quote {
+                        state = State::Code;
+                    }
+                    out.push(c);
+                }
+                State::LineComment => {
+                    if c == '\n' {
+                        state = State::Code;
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                }
+                State::BlockComment => {
+                    if c == '*' && next == Some('/') {
+                        state = State::Code;
+                        out.push_str("  ");
+                        i += 2;
+                        continue;
+                    }
+                    if c == '\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Extracts the right-hand side of a unique top-level `[export] const <NAME> = <expr>;`
+    /// declaration from TS source. Comments are stripped first, indented/local declarations are
+    /// ignored, the identifier must match exactly, and duplicate top-level declarations fail.
+    fn ts_const_rhs(src: &str, const_name: &str) -> Result<String, String> {
+        let stripped = strip_ts_comments(src);
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for (line_idx, line) in stripped.lines().enumerate() {
+            // Top-level declarations start in column 0; indented declarations live inside a
+            // namespace, function, class, or other nested scope.
+            if line.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let mut rest = line;
+            if let Some(after_export) = rest.strip_prefix("export ") {
+                rest = after_export.trim_start();
+            }
+            let Some(after_const) = rest.strip_prefix("const ") else {
+                continue;
+            };
+            let after_const = after_const.trim_start();
+            let ident_len = after_const
+                .char_indices()
+                .take_while(|&(_, c)| c == '_' || c == '$' || c.is_alphanumeric())
+                .last()
+                .map(|(idx, c)| idx + c.len_utf8())
+                .unwrap_or(0);
+            if ident_len == 0 || &after_const[..ident_len] != const_name {
+                continue;
+            }
+            let after_ident = after_const[ident_len..].trim_start();
+            let Some(rhs) = after_ident.strip_prefix('=') else {
+                return Err(format!(
+                    "line {}: top-level `const {const_name}` has no initializer",
+                    line_idx + 1
+                ));
+            };
+            if rhs.starts_with(['=', '>']) {
+                continue;
+            }
+            found.push((
+                line_idx + 1,
+                rhs.trim().trim_end_matches(';').trim().to_string(),
+            ));
+        }
+        match found.len() {
+            0 => Err(format!(
+                "no top-level `const {const_name}` declaration found"
+            )),
+            1 => Ok(found.remove(0).1),
+            n => Err(format!(
+                "expected a unique top-level `const {const_name}` declaration, found {n} at lines {}",
+                found
+                    .iter()
+                    .map(|(line, _)| line.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    #[test]
+    fn ts_const_rhs_ignores_comments_and_nested_scopes_and_requires_unique_match() {
+        let src = r#"
+// const VERSION = 99;
+/* const VERSION = 98; */
+const VERSION_EXTRA = 97;
+export const VERSION = 3;
+function nested() {
+  const VERSION = 96;
+}
+const URL = "http://example.com/*not a comment*/";
+"#;
+        assert_eq!(ts_const_rhs(src, "VERSION").unwrap(), "3");
+        assert_eq!(ts_const_rhs(src, "VERSION_EXTRA").unwrap(), "97");
+        assert_eq!(
+            ts_const_rhs(src, "URL").unwrap(),
+            "\"http://example.com/*not a comment*/\""
+        );
+        assert!(ts_const_rhs(src, "MISSING").is_err());
+        assert!(ts_const_rhs(src, "VERSIO").is_err());
+
+        let block_commented = "/*\nconst VERSION = 99;\n*/\nexport const VERSION = 3;\n";
+        assert_eq!(ts_const_rhs(block_commented, "VERSION").unwrap(), "3");
+
+        let duplicate = "export const VERSION = 3;\nexport const VERSION = 4;\n";
+        assert!(ts_const_rhs(duplicate, "VERSION").is_err());
+    }
+
     #[test]
     fn snapshot_version_is_consistent_across_rust_ts_binary_and_build_artifacts() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 
-        // 1. TypeScript `EXPECTED_INDEX_SNAPSHOT_VERSION` and `INDEX_CACHE_KEY` must match Rust's
+        // 1. TypeScript `PWA_INDEX_SNAPSHOT_VERSION` (single source of truth),
+        //    `EXPECTED_INDEX_SNAPSHOT_VERSION`, and `INDEX_CACHE_KEY` must match Rust's
         //    `CARD_INDEX_SNAPSHOT_VERSION`.
+        let protocol_ts_path = root.join("web/src/sw/protocol.ts");
+        let protocol_ts =
+            std::fs::read_to_string(&protocol_ts_path).expect("read web/src/sw/protocol.ts");
+        let protocol_version_rhs = ts_const_rhs(&protocol_ts, "PWA_INDEX_SNAPSHOT_VERSION")
+            .unwrap_or_else(|err| {
+                panic!("resolve PWA_INDEX_SNAPSHOT_VERSION in web/src/sw/protocol.ts: {err}")
+            });
+        let protocol_version: u32 = protocol_version_rhs.parse::<u32>().unwrap_or_else(|err| {
+            panic!(
+                "parse PWA_INDEX_SNAPSHOT_VERSION as u32 from web/src/sw/protocol.ts (`{protocol_version_rhs}`): {err}"
+            )
+        });
+        assert_eq!(
+            protocol_version, CARD_INDEX_SNAPSHOT_VERSION,
+            "web/src/sw/protocol.ts PWA_INDEX_SNAPSHOT_VERSION ({protocol_version}) must match Rust CARD_INDEX_SNAPSHOT_VERSION ({CARD_INDEX_SNAPSHOT_VERSION})"
+        );
+
         let idb_ts_path = root.join("web/src/index-idb-cache.ts");
         let idb_ts =
             std::fs::read_to_string(&idb_ts_path).expect("read web/src/index-idb-cache.ts");
-        let ts_version: u32 = idb_ts
-            .lines()
-            .find_map(|line| {
-                let trimmed = line.trim();
-                let rhs = trimmed.strip_prefix("export const EXPECTED_INDEX_SNAPSHOT_VERSION =")?;
-                rhs.trim().trim_end_matches(';').parse::<u32>().ok()
-            })
-            .expect("parse EXPECTED_INDEX_SNAPSHOT_VERSION from web/src/index-idb-cache.ts");
+        let idb_version_rhs = ts_const_rhs(&idb_ts, "EXPECTED_INDEX_SNAPSHOT_VERSION")
+            .unwrap_or_else(|err| {
+                panic!(
+                    "resolve EXPECTED_INDEX_SNAPSHOT_VERSION in web/src/index-idb-cache.ts: {err}"
+                )
+            });
+        let ts_version: u32 = match idb_version_rhs.parse::<u32>() {
+            Ok(version) => version,
+            Err(_) if idb_version_rhs == "PWA_INDEX_SNAPSHOT_VERSION" => protocol_version,
+            Err(_) => panic!(
+                "EXPECTED_INDEX_SNAPSHOT_VERSION must be a numeric literal or the `PWA_INDEX_SNAPSHOT_VERSION` alias, found `{idb_version_rhs}`"
+            ),
+        };
         assert_eq!(
             ts_version, CARD_INDEX_SNAPSHOT_VERSION,
             "web/src/index-idb-cache.ts EXPECTED_INDEX_SNAPSHOT_VERSION ({ts_version}) must match Rust CARD_INDEX_SNAPSHOT_VERSION ({CARD_INDEX_SNAPSHOT_VERSION})"
         );
 
-        let cache_key_version: u32 = idb_ts
-            .lines()
-            .find_map(|line| {
-                let trimmed = line.trim();
-                let rhs = trimmed.strip_prefix("const INDEX_CACHE_KEY =")?;
-                let quoted = rhs.trim().trim_end_matches(';').trim_matches('"');
-                let (_, suffix) = quoted.rsplit_once("-v")?;
-                suffix.parse::<u32>().ok()
-            })
-            .expect(
-                "parse -v<N> version suffix from INDEX_CACHE_KEY in web/src/index-idb-cache.ts",
-            );
+        let cache_key_rhs = ts_const_rhs(&idb_ts, "INDEX_CACHE_KEY").unwrap_or_else(|err| {
+            panic!("resolve INDEX_CACHE_KEY in web/src/index-idb-cache.ts: {err}")
+        });
+        let cache_key = cache_key_rhs.trim_matches('"');
+        let (_, suffix) = cache_key.rsplit_once("-v").expect(
+            "parse -v<N> version suffix from INDEX_CACHE_KEY in web/src/index-idb-cache.ts",
+        );
+        let cache_key_version: u32 = suffix.parse::<u32>().expect(
+            "parse -v<N> version suffix from INDEX_CACHE_KEY in web/src/index-idb-cache.ts",
+        );
         assert_eq!(
             cache_key_version, CARD_INDEX_SNAPSHOT_VERSION,
             "INDEX_CACHE_KEY version suffix (-v{cache_key_version}) must match Rust CARD_INDEX_SNAPSHOT_VERSION ({CARD_INDEX_SNAPSHOT_VERSION})"
@@ -1238,22 +1433,34 @@ pub mod db_tests {
             None
         };
 
-        // 5. If `web/dist/assets/*.wasm` exists, verify it returns `CARD_INDEX_SNAPSHOT_VERSION`
-        //    and stays byte-identical to `web/src/pkg/ygo_psct_wasm_bg.wasm`.
+        // 5. If `web/dist/assets` contains built WASM artifacts, verify they stay consistent with
+        //    `web/src/pkg/ygo_psct_wasm_bg.wasm` and `CARD_INDEX_SNAPSHOT_VERSION`. Production
+        //    builds strip the raw `.wasm` payload and ship the hashed zstd sidecar
+        //    `ygo_psct_wasm_bg.wasm-<hash>.zst` instead (see `stripRedundantRawWasmAssets` in
+        //    `web/vite.config.ts`).
+        const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
         let dist_assets_dir = root.join("web/dist/assets");
         if dist_assets_dir.is_dir() {
-            let mut dist_wasm_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dist_assets_dir)
-                .expect("read web/dist/assets")
-                .filter_map(|entry| {
-                    let path = entry.ok()?.path();
-                    (path.extension().and_then(|e| e.to_str()) == Some("wasm")).then_some(path)
-                })
-                .collect();
+            let mut dist_wasm_paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut dist_wasm_zst_paths: Vec<std::path::PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(&dist_assets_dir).expect("read web/dist/assets") {
+                let path = entry.expect("read web/dist/assets entry").path();
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if file_name.ends_with(".zst") && file_name.contains(".wasm") {
+                    dist_wasm_zst_paths.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                    dist_wasm_paths.push(path);
+                }
+            }
             dist_wasm_paths.sort();
+            dist_wasm_zst_paths.sort();
             if dist_bin_path.exists() {
                 assert!(
-                    !dist_wasm_paths.is_empty(),
-                    "web/dist/data/cards-index.bin exists but web/dist/assets contains no .wasm binary — run `cd web && bun run build`"
+                    !dist_wasm_paths.is_empty() || !dist_wasm_zst_paths.is_empty(),
+                    "web/dist/data/cards-index.bin exists but web/dist/assets contains no WASM binary or `.wasm*.zst` sidecar — run `cd web && bun run build`"
                 );
             }
             for dist_wasm_path in dist_wasm_paths {
@@ -1282,7 +1489,117 @@ pub mod db_tests {
                     );
                 }
             }
+            if !dist_wasm_zst_paths.is_empty() {
+                let pkg_wasm_zst_path = root.join("web/src/pkg/ygo_psct_wasm_bg.wasm.zst");
+                let pkg_wasm_zst = std::fs::read(&pkg_wasm_zst_path).unwrap_or_else(|e| {
+                    panic!(
+                        "web/dist/assets contains zstd WASM sidecars but failed to read {}: {e} — run `cd web && bun run build:wasm`",
+                        pkg_wasm_zst_path.display()
+                    )
+                });
+                assert!(
+                    pkg_wasm_zst.starts_with(&ZSTD_MAGIC),
+                    "web/src/pkg/ygo_psct_wasm_bg.wasm.zst must start with the Zstandard magic bytes — run `cd web && bun run build:wasm`"
+                );
+                let pkg_wasm_zst_raw = decompress_zstd_wasm_sidecar(
+                    &pkg_wasm_zst_path,
+                    &pkg_wasm_zst,
+                    "run `cd web && bun run build:wasm`",
+                );
+                let pkg_zst_version = decode_wasm_exported_const_u32(
+                    &pkg_wasm_zst_raw,
+                    "card_index_snapshot_version",
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "Failed to verify compiled `card_index_snapshot_version` in decompressed {}: {err} — run `cd web && bun run build:wasm`",
+                        pkg_wasm_zst_path.display()
+                    )
+                });
+                assert_eq!(
+                    pkg_zst_version, CARD_INDEX_SNAPSHOT_VERSION,
+                    "Stale decompressed {} returns card_index_snapshot_version() = v{pkg_zst_version} != CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION} — run `cd web && bun run build:wasm`",
+                    pkg_wasm_zst_path.display()
+                );
+                if let Some(ref pkg_bytes) = pkg_wasm_bytes {
+                    assert!(
+                        pkg_wasm_zst_raw == *pkg_bytes,
+                        "Decompressed {} ({} bytes) differs from web/src/pkg/ygo_psct_wasm_bg.wasm ({} bytes) — run `cd web && bun run build:wasm`",
+                        pkg_wasm_zst_path.display(),
+                        pkg_wasm_zst_raw.len(),
+                        pkg_bytes.len(),
+                    );
+                }
+                for dist_wasm_zst_path in dist_wasm_zst_paths {
+                    let dist_wasm_zst_bytes = std::fs::read(&dist_wasm_zst_path)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", dist_wasm_zst_path.display()));
+                    assert!(
+                        dist_wasm_zst_bytes.starts_with(&ZSTD_MAGIC),
+                        "{} must start with the Zstandard magic bytes — run `cd web && bun run build`",
+                        dist_wasm_zst_path.display()
+                    );
+                    let dist_wasm_raw = decompress_zstd_wasm_sidecar(
+                        &dist_wasm_zst_path,
+                        &dist_wasm_zst_bytes,
+                        "run `cd web && bun run build`",
+                    );
+                    let dist_zst_version = decode_wasm_exported_const_u32(
+                        &dist_wasm_raw,
+                        "card_index_snapshot_version",
+                    )
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "Failed to verify compiled `card_index_snapshot_version` in decompressed {}: {err} — run `cd web && bun run build`",
+                            dist_wasm_zst_path.display()
+                        )
+                    });
+                    assert_eq!(
+                        dist_zst_version, CARD_INDEX_SNAPSHOT_VERSION,
+                        "Stale decompressed {} returns card_index_snapshot_version() = v{dist_zst_version} != CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION} — run `cd web && bun run build`",
+                        dist_wasm_zst_path.display()
+                    );
+                    assert!(
+                        dist_wasm_raw == pkg_wasm_zst_raw,
+                        "Stale decompressed {} ({} bytes) differs from decompressed web/src/pkg/ygo_psct_wasm_bg.wasm.zst ({} bytes) — run `cd web && bun run build`",
+                        dist_wasm_zst_path.display(),
+                        dist_wasm_raw.len(),
+                        pkg_wasm_zst_raw.len(),
+                    );
+                    if let Some(ref pkg_bytes) = pkg_wasm_bytes {
+                        assert!(
+                            dist_wasm_raw == *pkg_bytes,
+                            "Stale decompressed {} ({} bytes) differs from web/src/pkg/ygo_psct_wasm_bg.wasm ({} bytes) — run `cd web && bun run build`",
+                            dist_wasm_zst_path.display(),
+                            dist_wasm_raw.len(),
+                            pkg_bytes.len(),
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    /// Decompresses a Zstandard-encoded WASM sidecar and fails loudly with the rebuild hint on
+    /// malformed streams so a corrupt/stale sidecar can never pass on magic bytes alone.
+    fn decompress_zstd_wasm_sidecar(
+        path: &std::path::Path,
+        compressed: &[u8],
+        rebuild_hint: &str,
+    ) -> Vec<u8> {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(compressed).unwrap_or_else(|e| {
+            panic!(
+                "{} is not a valid Zstandard stream: {e:?} — {rebuild_hint}",
+                path.display()
+            )
+        });
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut out).unwrap_or_else(|e| {
+            panic!(
+                "failed to decompress {}: {e:?} — {rebuild_hint}",
+                path.display()
+            )
+        });
+        out
     }
 
     /// Decodes a WebAssembly 1.0/2.0 binary's Import, Export, and Code sections to read the

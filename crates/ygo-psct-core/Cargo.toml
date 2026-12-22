@@ -19,6 +19,9 @@ rapidfuzz.workspace = true
 serde.workspace = true
 winnow.workspace = true
 
+[dev-dependencies]
+ruzstd.workspace = true
+
 [[test]]
 name = "golden_rulings"
 path = "../../tests/golden_rulings.rs"

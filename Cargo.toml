@@ -30,6 +30,7 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlE
 dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "mounted", "router"] }
 dioxus-web = { version = "0.7.10", default-features = false, features = ["mounted", "document"] }
 proptest = "1.5"
+ruzstd = "0.9"
 insta = { version = "1.40", features = ["json", "yaml"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2.12", features = ["gzip", "brotli"] }

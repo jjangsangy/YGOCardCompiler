@@ -26,6 +26,21 @@ html[data-route="app"] #home-landing *,
   }
 }
 
+/* Base declarations stay `paused` at rest; resume decorative motion only while
+   the Home landing is the live route and actually visible */
+html:not([data-boot="app"]):not([data-route="app"])
+  #home-landing:not([hidden]) {
+  & .home-hero-aurora,
+  & .home-hero-rail,
+  & .home-float-card,
+  & .home-marquee-track,
+  & .home-hero-levitate,
+  & .home-hero-shot-glow,
+  & .home-eyebrow-dot::after {
+    animation-play-state: running;
+  }
+}
+
 html[data-app-mounted="true"][data-route="home"] {
   & #app {
     position: sticky;
@@ -1440,13 +1455,11 @@ html[data-home-chapters-init="pending"] .home-chapter {
   }
 }
 
-/* Reduced motion: decorative infinite animations are fully disabled at rest */
+/* Vestibular-safe reduced-motion choreography: eliminates pulse, glow, aurora,
+   and rapid light rails while preserving calm, slow drift for cards/marquee */
 @media (prefers-reduced-motion: reduce) {
   .home-hero-aurora,
   .home-eyebrow-dot::after,
-  .home-float-card,
-  .home-marquee-track,
-  .home-hero-levitate,
   .home-hero-shot-glow,
   .home-shot-fade[data-img-state="loading"]::before,
   .home-shot-fade[data-img-state="loading"]::after {
@@ -1456,6 +1469,20 @@ html[data-home-chapters-init="pending"] .home-chapter {
   .home-hero-rail {
     animation: none !important;
     opacity: 0 !important;
+  }
+
+  .home-hero-levitate {
+    --levitate-y: -9px;
+    animation-duration: 6.8s;
+  }
+
+  .home-marquee-track {
+    animation-duration: 46s;
+  }
+
+  .home-float-card {
+    --float-amp: 0.45;
+    animation-duration: 18s;
   }
 }
 

@@ -170,40 +170,107 @@ describe("Home resting motion invariants", () => {
     );
   });
 
-  it("disables every infinite animation under prefers-reduced-motion: reduce", () => {
+  it("resumes every decorative infinite animation while the Home route is visible", () => {
+    const normalizeSelector = (selector: string): string =>
+      selector.replace(/\s+/g, " ").trim();
     const infiniteSelectors = new Set<string>();
     for (const decl of declarations) {
       if (decl.media && REDUCED_MOTION_MEDIA.test(decl.media)) continue;
       if (
-        (decl.prop === "animation" || decl.prop === "animation-name") &&
-        HAS_INFINITE_TOKEN.test(decl.value)
+        (decl.prop !== "animation" && decl.prop !== "animation-name") ||
+        !HAS_INFINITE_TOKEN.test(decl.value)
       ) {
-        for (const selector of splitSelectorList(decl.selector)) {
-          infiniteSelectors.add(selector);
+        continue;
+      }
+      if (decl.selector.includes('[data-img-state="loading"]')) continue;
+      for (const selector of splitSelectorList(decl.selector)) {
+        infiniteSelectors.add(normalizeSelector(selector));
+      }
+    }
+    const homeActiveScope =
+      'html:not([data-boot="app"]):not([data-route="app"])' +
+      " #home-landing:not([hidden])";
+    const runningSelectors = new Set<string>();
+    for (const decl of declarations) {
+      if (decl.prop !== "animation-play-state" || decl.value !== "running") {
+        continue;
+      }
+      if (
+        decl.media &&
+        !/prefers-reduced-motion\s*:\s*no-preference/i.test(decl.media)
+      ) {
+        continue;
+      }
+      for (const selector of splitSelectorList(decl.selector)) {
+        const normalized = normalizeSelector(selector);
+        if (normalized.startsWith(`${homeActiveScope} `)) {
+          runningSelectors.add(normalized);
         }
       }
     }
-    const reducedDisabledSelectors = new Set<string>();
-    for (const decl of declarations) {
-      if (!decl.media || !REDUCED_MOTION_MEDIA.test(decl.media)) continue;
-      if (decl.prop !== "animation" && decl.prop !== "animation-name") continue;
-      if (!HAS_NONE_TOKEN.test(decl.value)) continue;
-      for (const selector of splitSelectorList(decl.selector)) {
-        reducedDisabledSelectors.add(selector);
-      }
-    }
     const missing = [...infiniteSelectors].filter(
-      (selector) => !reducedDisabledSelectors.has(selector),
+      (selector) => !runningSelectors.has(`${homeActiveScope} ${selector}`),
     );
     assert.deepEqual(
       missing,
       [],
-      `reduced-motion must disable every infinite animation selector:\n${missing.join("\n")}`,
+      `decorative infinite animations must resume while the Home route is visible:\n${missing.join("\n")}`,
     );
     assert.ok(
       infiniteSelectors.size > 0,
       "expected at least one infinite animation declaration to verify",
     );
+  });
+
+  it("keeps calm drift live but gentle under prefers-reduced-motion: reduce while disabling pulse, glow, and rails", () => {
+    const reducedMotionDecls = declarations.filter(
+      (decl) => decl.media && REDUCED_MOTION_MEDIA.test(decl.media),
+    );
+    const disabledSelectors = new Set<string>();
+    const gentledSelectors = new Set<string>();
+    for (const decl of reducedMotionDecls) {
+      for (const selector of splitSelectorList(decl.selector)) {
+        const disables =
+          (decl.prop === "animation" || decl.prop === "animation-name") &&
+          HAS_NONE_TOKEN.test(decl.value);
+        if (disables) {
+          disabledSelectors.add(selector);
+          continue;
+        }
+        const gentles =
+          decl.prop === "animation-duration" ||
+          decl.prop === "--float-amp" ||
+          decl.prop === "--levitate-y";
+        if (gentles) {
+          gentledSelectors.add(selector);
+        }
+      }
+    }
+    for (const selector of [
+      ".home-hero-aurora",
+      ".home-hero-rail",
+      ".home-eyebrow-dot::after",
+      ".home-hero-shot-glow",
+    ]) {
+      assert.ok(
+        disabledSelectors.has(selector),
+        `reduced-motion must disable ${selector}`,
+      );
+    }
+    for (const selector of [
+      ".home-float-card",
+      ".home-marquee-track",
+      ".home-hero-levitate",
+    ]) {
+      assert.ok(
+        !disabledSelectors.has(selector),
+        `reduced-motion must keep calm drift live for ${selector}`,
+      );
+      assert.ok(
+        gentledSelectors.has(selector),
+        `reduced-motion must slow or soften ${selector}`,
+      );
+    }
   });
 
   it("does not leave resting GPU layer promotion hints in landing.css", () => {
